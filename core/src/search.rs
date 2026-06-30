@@ -103,6 +103,9 @@ pub struct Searcher<'a, Tt: TranspositionTable> {
     /// the search root when a net is loaded, then advanced and restored around
     /// each make/unmake so leaf evaluation needs no full refresh.
     accumulator: Option<Accumulator>,
+    /// Whether null-move pruning is enabled. A measurement toggle (env
+    /// `BRANDO_NULL_MOVE=0` disables it) so an SPRT can A/B it against the base.
+    null_move: bool,
 }
 
 impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
@@ -152,6 +155,7 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             pv_table: vec![Vec::new(); MAX_SEARCH_PLY],
             eval_net: None,
             accumulator: None,
+            null_move: std::env::var("BRANDO_NULL_MOVE").map_or(true, |value| value != "0"),
         }
     }
 
@@ -385,6 +389,30 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             }
         }
         let tt_move = stored_entry.and_then(|entry| entry.best_move);
+
+        // Null-move pruning: give the opponent a free move; if our position is still
+        // at least `beta` after a reduced-depth search, it is too good to need a full
+        // search — prune. Skipped in check (a null move would be illegal), in
+        // king-and-pawn endings (zugzwang breaks the "a free move only helps"
+        // assumption), and against a mate-range beta (no mate from a pruned branch).
+        if self.null_move
+            && depth >= 3
+            && !is_in_check
+            && beta < MATE_THRESHOLD
+            && board.has_non_pawn_material(board.side_to_move())
+        {
+            let reduction = 2 + depth / 6;
+            let undo = board.make_null_move();
+            let (_, null_score) =
+                self.negamax(board, depth - 1 - reduction, -beta, -beta + 1, ply + 1);
+            board.unmake_null_move(undo);
+            if self.stopped {
+                return (None, 0);
+            }
+            if -null_score >= beta {
+                return (None, beta);
+            }
+        }
 
         let moves = if depth <= 0 {
             let perspective = if board.side_to_move() == Color::White {

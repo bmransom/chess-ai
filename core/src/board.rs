@@ -25,6 +25,14 @@ pub struct Undo {
     zobrist: u64,
 }
 
+/// State needed to reverse a null move (a "pass" — no piece moves).
+#[derive(Clone, Copy)]
+pub struct NullUndo {
+    en_passant: Option<Square>,
+    halfmove_clock: u16,
+    zobrist: u64,
+}
+
 #[derive(Clone)]
 pub struct Board {
     pieces: [[Bitboard; NUM_PIECE_TYPES]; NUM_COLORS],
@@ -215,6 +223,17 @@ impl Board {
     #[inline]
     pub fn pieces(&self, color: Color, piece_type: PieceType) -> Bitboard {
         self.pieces[color.index()][piece_type.index()]
+    }
+
+    /// True when `color` has at least one knight, bishop, rook, or queen. Null-move
+    /// pruning is disabled without it: in king-and-pawn endings passing can be the
+    /// best move (zugzwang), so the "a free move can only help" assumption breaks.
+    #[inline]
+    pub fn has_non_pawn_material(&self, color: Color) -> bool {
+        use PieceType::{Bishop, Knight, Queen, Rook};
+        [Knight, Bishop, Rook, Queen]
+            .into_iter()
+            .any(|piece_type| self.pieces(color, piece_type) != 0)
     }
 
     #[inline]
@@ -411,6 +430,35 @@ impl Board {
         self.side_to_move = us;
         self.zobrist = undo.zobrist;
     }
+
+    /// Pass the move to the opponent without moving a piece (null-move pruning).
+    /// Clears the en-passant right and flips the side to move, updating the zobrist
+    /// key for both — mirroring the side and en-passant handling in `make_move`.
+    pub fn make_null_move(&mut self) -> NullUndo {
+        let z = keys();
+        let undo = NullUndo {
+            en_passant: self.en_passant,
+            halfmove_clock: self.halfmove_clock,
+            zobrist: self.zobrist,
+        };
+        if let Some(square) = self.en_passant {
+            self.zobrist ^= z.en_passant_file[file_of(square) as usize];
+        }
+        self.en_passant = None;
+        self.halfmove_clock += 1;
+        self.side_to_move = self.side_to_move.opponent();
+        self.zobrist ^= z.side_to_move;
+        undo
+    }
+
+    /// Reverse `make_null_move`, restoring the side to move, en-passant square,
+    /// halfmove clock, and zobrist key bit-identically.
+    pub fn unmake_null_move(&mut self, undo: NullUndo) {
+        self.side_to_move = self.side_to_move.opponent();
+        self.en_passant = undo.en_passant;
+        self.halfmove_clock = undo.halfmove_clock;
+        self.zobrist = undo.zobrist;
+    }
 }
 
 /// The castling rights to keep when a piece leaves or lands on `square`.
@@ -490,5 +538,42 @@ mod tests {
             Board::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
                 .unwrap();
         walk(&mut board, 3);
+    }
+
+    #[test]
+    fn make_null_move_round_trips() {
+        // A position with an en-passant square, to exercise its clearing (AC-1.4).
+        let mut board =
+            Board::from_fen("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3")
+                .unwrap();
+        let fen_before = board.to_fen();
+        let zobrist_before = board.zobrist;
+        let side_before = board.side_to_move();
+
+        let undo = board.make_null_move();
+        assert_eq!(board.side_to_move(), side_before.opponent(), "side flips");
+        assert_eq!(board.en_passant(), None, "en passant is cleared");
+        assert_eq!(
+            board.zobrist,
+            board.compute_zobrist(),
+            "incremental key matches a from-scratch recompute"
+        );
+
+        board.unmake_null_move(undo);
+        assert_eq!(board.to_fen(), fen_before, "fen restored");
+        assert_eq!(board.zobrist, zobrist_before, "zobrist restored");
+        assert_eq!(board.side_to_move(), side_before, "side restored");
+    }
+
+    #[test]
+    fn has_non_pawn_material_guards_zugzwang() {
+        // King and pawns only — null-move pruning must stay disabled.
+        let kp = Board::from_fen("8/5k2/8/8/8/3K4/4P3/8 w - - 0 1").unwrap();
+        assert!(!kp.has_non_pawn_material(Color::White));
+        assert!(!kp.has_non_pawn_material(Color::Black));
+        // A side with a knight has non-pawn material.
+        let with_knight = Board::from_fen("8/5k2/8/8/8/3K1N2/4P3/8 w - - 0 1").unwrap();
+        assert!(with_knight.has_non_pawn_material(Color::White));
+        assert!(!with_knight.has_non_pawn_material(Color::Black));
     }
 }
