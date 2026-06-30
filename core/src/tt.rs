@@ -27,8 +27,18 @@ pub struct HashEntry {
     pub age: u16,
 }
 
-/// 2^20 + 7 (prime), matching the original.
-const TABLE_SIZE: usize = 1_048_583;
+/// Default Hash: 2^24 slots = 256 MiB for the lockless table (16 bytes/slot). The
+/// table must hold the search tree or multi-core thrashes it — a too-small TT makes
+/// multi-core suffer more than single-core (a known Lazy SMP pitfall) — so it is
+/// sized by the `Hash` option (`slots_for_mb`).
+const TABLE_SIZE: usize = 16_777_216;
+/// Default Hash size in MiB.
+pub const DEFAULT_HASH_MB: usize = 256;
+
+/// Lockless-table slot count for a `Hash` size in MiB (16 bytes per slot).
+pub fn slots_for_mb(mb: usize) -> usize {
+    (mb * 1024 * 1024 / 16).max(1)
+}
 
 /// A Zobrist-keyed cache of evaluated positions. `probe` and `replace` take
 /// `&self` so one table can back several searches at once; the backend supplies
@@ -62,8 +72,13 @@ impl Default for ExclusiveTranspositionTable {
 
 impl ExclusiveTranspositionTable {
     pub fn new() -> ExclusiveTranspositionTable {
+        ExclusiveTranspositionTable::new_sized(TABLE_SIZE)
+    }
+
+    /// A table with `slots` entries (the `Hash` option resizes it).
+    pub fn new_sized(slots: usize) -> ExclusiveTranspositionTable {
         ExclusiveTranspositionTable {
-            table: RefCell::new(vec![None; TABLE_SIZE]),
+            table: RefCell::new(vec![None; slots]),
         }
     }
 
@@ -80,16 +95,17 @@ impl ExclusiveTranspositionTable {
 
 impl TranspositionTable for ExclusiveTranspositionTable {
     fn probe(&self, zobrist: u64) -> Option<HashEntry> {
-        let index = (zobrist % TABLE_SIZE as u64) as usize;
-        match self.table.borrow()[index] {
+        let table = self.table.borrow();
+        let index = (zobrist % table.len() as u64) as usize;
+        match table[index] {
             Some(stored) if stored.zobrist == zobrist => Some(stored),
             _ => None,
         }
     }
 
     fn replace(&self, entry: HashEntry) {
-        let index = (entry.zobrist % TABLE_SIZE as u64) as usize;
         let mut table = self.table.borrow_mut();
+        let index = (entry.zobrist % table.len() as u64) as usize;
         let should_replace = match table[index] {
             None => true,
             Some(stored) => entry.age > stored.age || entry.depth > stored.depth,
@@ -146,8 +162,13 @@ impl LocklessTranspositionTable {
     const VALUE_BITS: u32 = 18;
 
     pub fn new() -> LocklessTranspositionTable {
+        LocklessTranspositionTable::new_sized(TABLE_SIZE)
+    }
+
+    /// A table with `slots` entries (the `Hash` option resizes it).
+    pub fn new_sized(slots: usize) -> LocklessTranspositionTable {
         LocklessTranspositionTable {
-            table: (0..TABLE_SIZE).map(|_| AtomicSlot::empty()).collect(),
+            table: (0..slots).map(|_| AtomicSlot::empty()).collect(),
         }
     }
 
@@ -202,7 +223,7 @@ impl Default for LocklessTranspositionTable {
 
 impl TranspositionTable for LocklessTranspositionTable {
     fn probe(&self, zobrist: u64) -> Option<HashEntry> {
-        let slot = &self.table[(zobrist % TABLE_SIZE as u64) as usize];
+        let slot = &self.table[(zobrist % self.table.len() as u64) as usize];
         let data = slot.data.load(Ordering::Relaxed);
         let key = slot.key.load(Ordering::Relaxed);
         // The checksum holds only when both words come from the same store.
@@ -210,7 +231,7 @@ impl TranspositionTable for LocklessTranspositionTable {
     }
 
     fn replace(&self, entry: HashEntry) {
-        let slot = &self.table[(entry.zobrist % TABLE_SIZE as u64) as usize];
+        let slot = &self.table[(entry.zobrist % self.table.len() as u64) as usize];
         let stored = slot.data.load(Ordering::Relaxed);
         let stored_depth = ((stored >> Self::DEPTH_SHIFT) & Self::DEPTH_MASK) as u8 as i8 as i32;
         let stored_age = ((stored >> Self::AGE_SHIFT) & Self::AGE_MASK) as u16;

@@ -22,7 +22,10 @@ def talk():
     chess to brandobot_core. A single Searcher holds the game's position and
     transposition table."""
     searcher = brandobot_core.Searcher()
-    depth, net, threads = parse_engine_args()
+    depth, net, threads, hash_mb = parse_engine_args()
+    if hash_mb != 256:
+        searcher.set_hash(hash_mb)
+        print(f">>> hash: {hash_mb} MiB", file=sys.stderr)
     if net:
         searcher.load_nnue(net)
         print(f">>> loaded nnue: {net}", file=sys.stderr)
@@ -45,6 +48,7 @@ def command(searcher, depth, message):
     if message == "uci":
         print("id name brandobot")
         print("id author Brandon Ransom")
+        print("option name Hash type spin default 256 min 1 max 32768")
         print(f"option name Threads type spin default 1 min 1 max {os.cpu_count() or 1}")
         print("uciok")
         return
@@ -80,6 +84,8 @@ def set_option(searcher, message):
     value = tokens[tokens.index("value") + 1]
     if name == "threads":
         searcher.set_threads(min(max(1, int(value)), os.cpu_count() or 1))
+    elif name == "hash":
+        searcher.set_hash(max(1, int(value)))
 
 
 def go(searcher, default_depth, message):
@@ -158,5 +164,8 @@ def parse_engine_args():
     parser.add_argument(
         "--threads", type=int, default=1, help="Lazy SMP worker threads (default: 1)"
     )
+    parser.add_argument(
+        "--hash-mb", type=int, default=256, help="transposition table size in MiB (default: 256)"
+    )
     args, _ = parser.parse_known_args()
-    return int(args.depth), args.net, int(args.threads)
+    return int(args.depth), args.net, int(args.threads), int(args.hash_mb)

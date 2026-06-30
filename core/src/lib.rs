@@ -74,19 +74,24 @@ struct Searcher {
     /// The `Sync` table the parallel workers share; the single-threaded path uses
     /// `transposition_table`. Cleared on `new_game`.
     lockless_table: LocklessTranspositionTable,
+    /// Transposition-table size in slots, set by the `Hash` option. Survives
+    /// `new_game`; both tables are reallocated to it.
+    hash_slots: usize,
 }
 
 #[pymethods]
 impl Searcher {
     #[new]
     fn new() -> Self {
+        let hash_slots = tt::slots_for_mb(tt::DEFAULT_HASH_MB);
         Searcher {
             board: Board::startpos(),
-            transposition_table: ExclusiveTranspositionTable::new(),
+            transposition_table: ExclusiveTranspositionTable::new_sized(hash_slots),
             last_decision_tree: None,
             eval_net: None,
             threads: 1,
-            lockless_table: LocklessTranspositionTable::new(),
+            lockless_table: LocklessTranspositionTable::new_sized(hash_slots),
+            hash_slots,
         }
     }
 
@@ -94,8 +99,8 @@ impl Searcher {
     /// any captured decision tree. The loaded NNUE network and thread count are kept.
     fn new_game(&mut self) {
         self.board = Board::startpos();
-        self.transposition_table = ExclusiveTranspositionTable::new();
-        self.lockless_table = LocklessTranspositionTable::new();
+        self.transposition_table = ExclusiveTranspositionTable::new_sized(self.hash_slots);
+        self.lockless_table = LocklessTranspositionTable::new_sized(self.hash_slots);
         self.last_decision_tree = None;
     }
 
@@ -104,6 +109,15 @@ impl Searcher {
     /// lockless table. Node-limited search always runs single-threaded.
     fn set_threads(&mut self, threads: usize) {
         self.threads = threads.max(1);
+    }
+
+    /// Resize the transposition tables to `mb` MiB (the UCI `Hash` option). Both the
+    /// single-threaded table and the shared lockless table are reallocated; a too-small
+    /// table makes multi-threaded search thrash and lose Elo.
+    fn set_hash(&mut self, mb: usize) {
+        self.hash_slots = tt::slots_for_mb(mb.max(1));
+        self.transposition_table = ExclusiveTranspositionTable::new_sized(self.hash_slots);
+        self.lockless_table = LocklessTranspositionTable::new_sized(self.hash_slots);
     }
 
     /// Load an NNUE network from a file; leaf positions then evaluate through it

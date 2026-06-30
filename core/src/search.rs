@@ -553,7 +553,7 @@ pub fn search_parallel<Tt: TranspositionTable + Sync>(
             .map(|worker| worker.join().expect("a search worker panicked"))
             .collect();
         let total_nodes: u64 = results.iter().map(|result| result.nodes).sum();
-        let mut result = vote(results);
+        let mut result = select_result(results);
         result.nodes = total_nodes;
         result
     })
@@ -563,9 +563,9 @@ pub fn search_parallel<Tt: TranspositionTable + Sync>(
 /// score, and return the deepest worker proposing it (Stockfish best-thread
 /// voting). A worker reporting a nearer mate carries the higher score, so it
 /// outvotes a deeper non-mate; ties break toward greater depth.
-fn vote(results: Vec<SearchResult>) -> SearchResult {
-    // A forced mate for us is decisive at any depth — prefer the nearest (highest
-    // score). This guards the one case where a shallow worker should win.
+fn select_result(results: Vec<SearchResult>) -> SearchResult {
+    // A forced mate found by any worker is decisive — prefer the nearest. A helper
+    // can find one sooner (it skips toward depth), so worker 0 may not have it yet.
     if let Some(index) = results
         .iter()
         .enumerate()
@@ -576,37 +576,14 @@ fn vote(results: Vec<SearchResult>) -> SearchResult {
         return results.into_iter().nth(index).expect("index is valid");
     }
 
-    // Otherwise only the deepest workers vote: a shallower search must never
-    // override a deeper one (which loses Elo). Among the deepest, the move the
-    // workers most agree on wins, weighted by score; ties break toward depth.
-    let max_depth = results.iter().map(|result| result.depth).max().unwrap_or(0);
-    let min_score = i64::from(
-        results
-            .iter()
-            .filter(|worker| worker.depth == max_depth)
-            .map(|worker| worker.score)
-            .min()
-            .unwrap_or(0),
-    );
-    let mut best_index = 0;
-    let mut best_votes = i64::MIN;
-    for (index, candidate) in results.iter().enumerate() {
-        if candidate.depth != max_depth {
-            continue;
-        }
-        let move_votes: i64 = results
-            .iter()
-            .filter(|worker| worker.depth == max_depth && worker.best_move == candidate.best_move)
-            .map(|worker| i64::from(worker.score) - min_score + 1)
-            .sum();
-        if move_votes > best_votes {
-            best_votes = move_votes;
-            best_index = index;
-        }
-    }
+    // Otherwise return worker 0: the only worker that searched every depth, so its
+    // result is the highest quality. Thread voting was a net loss here — a staggered
+    // helper reaches a higher depth NUMBER by skipping plies, but that result is
+    // weaker than worker 0's, and voting kept selecting it. The helpers' value is in
+    // enriching the shared TT (which worker 0 reads), not in handing over the move.
     results
         .into_iter()
-        .nth(best_index)
+        .next()
         .expect("thread_count is at least 1")
 }
 
@@ -1199,26 +1176,24 @@ mod tests {
     }
 
     #[test]
-    fn vote_agrees_among_the_deepest_and_ignores_shallow_workers() {
-        // AC-7.3: among the deepest workers (depth 12) the agreed move 10 beats the
-        // lone move 20 at equal score; the shallow worker (depth 8, huge score) must
-        // NOT override a deeper search — the bug that cost -147 Elo.
-        let winner = vote(vec![
-            result(Some(Move(30)), 999, 8),
-            result(Some(Move(10)), 50, 12),
-            result(Some(Move(10)), 50, 12),
-            result(Some(Move(20)), 50, 12),
+    fn select_returns_worker_zero_not_a_leapfrogged_helper() {
+        // AC-7.3: worker 0 (index 0) searched every depth; a helper reached a higher
+        // depth NUMBER by skipping plies but its result is weaker — return worker 0.
+        let winner = select_result(vec![
+            result(Some(Move(10)), 30, 6), // worker 0: solid depth 6
+            result(Some(Move(20)), 80, 8), // a leapfrogged helper: flimsy depth 8
         ]);
         assert_eq!(winner.best_move, Some(Move(10)));
     }
 
     #[test]
-    fn vote_prefers_a_nearer_mate_to_a_deeper_non_mate() {
-        // AC-7.4: a worker reporting a forced mate outvotes a deeper non-mate.
-        let winner = vote(vec![
-            result(Some(Move(20)), 600, 20),
-            result(Some(Move(10)), MATE - 5, 8),
+    fn select_prefers_a_mate_from_any_worker() {
+        // AC-7.4: a forced mate found by any worker is decisive, over worker 0's
+        // non-mate (a helper can reach it sooner by skipping toward depth).
+        let winner = select_result(vec![
+            result(Some(Move(10)), 30, 6),
+            result(Some(Move(20)), MATE - 5, 8),
         ]);
-        assert_eq!(winner.best_move, Some(Move(10)));
+        assert_eq!(winner.best_move, Some(Move(20)));
     }
 }
