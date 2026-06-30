@@ -41,6 +41,17 @@ const HISTORY_MAX: i32 = 1 << 24;
 const SKIP_SIZE: [i32; 20] = [1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 const SKIP_PHASE: [i32; 20] = [0, 1, 0, 1, 2, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
+/// Late-move reductions: the first this-many moves (the TT move and captures lead
+/// the order) keep full depth; later quiet moves may be reduced.
+const LMR_THRESHOLD: usize = 3;
+
+/// The depth reduction for a late quiet move — the standard log-log curve, clamped
+/// to `[1, depth - 2]` so the reduced child never drops below depth 1 (AC-2.4).
+fn lmr_reduction(depth: i32, move_index: usize) -> i32 {
+    let r = (0.75 + (depth as f64).ln() * (move_index as f64).ln() / 2.25) as i32;
+    r.clamp(1, (depth - 2).max(1))
+}
+
 /// The limits for one search. All times are milliseconds.
 #[derive(Clone, Copy, Default)]
 pub struct SearchLimits {
@@ -106,6 +117,8 @@ pub struct Searcher<'a, Tt: TranspositionTable> {
     /// Whether null-move pruning is enabled. A measurement toggle (env
     /// `BRANDO_NULL_MOVE=0` disables it) so an SPRT can A/B it against the base.
     null_move: bool,
+    /// Whether late-move reductions are enabled (env `BRANDO_LMR=0` disables it).
+    lmr: bool,
 }
 
 impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
@@ -155,7 +168,11 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             pv_table: vec![Vec::new(); MAX_SEARCH_PLY],
             eval_net: None,
             accumulator: None,
-            null_move: std::env::var("BRANDO_NULL_MOVE").map_or(true, |value| value != "0"),
+            // Default OFF: both reach greater depth but measured an Elo regression at
+            // this engine's shallow depths (the deeper tree is too thin to be sound).
+            // Kept behind toggles for future tuning; `=1` enables for an A/B.
+            null_move: std::env::var("BRANDO_NULL_MOVE").map_or(false, |value| value == "1"),
+            lmr: std::env::var("BRANDO_LMR").map_or(false, |value| value == "1"),
         }
     }
 
@@ -401,16 +418,27 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             && beta < MATE_THRESHOLD
             && board.has_non_pawn_material(board.side_to_move())
         {
-            let reduction = 2 + depth / 6;
-            let undo = board.make_null_move();
-            let (_, null_score) =
-                self.negamax(board, depth - 1 - reduction, -beta, -beta + 1, ply + 1);
-            board.unmake_null_move(undo);
-            if self.stopped {
-                return (None, 0);
-            }
-            if -null_score >= beta {
-                return (None, beta);
+            // Only when the static eval already meets beta. The standard guard: if we
+            // are not already winning, a shallow null search can falsely conclude we
+            // are and prune a real line — the tactical blindness this avoids.
+            let perspective = if board.side_to_move() == Color::White {
+                1
+            } else {
+                -1
+            };
+            let static_eval = self.evaluate(board) * perspective;
+            if static_eval >= beta {
+                let reduction = 2 + depth / 6;
+                let undo = board.make_null_move();
+                let (_, null_score) =
+                    self.negamax(board, depth - 1 - reduction, -beta, -beta + 1, ply + 1);
+                board.unmake_null_move(undo);
+                if self.stopped {
+                    return (None, 0);
+                }
+                if -null_score >= beta {
+                    return (None, beta);
+                }
             }
         }
 
@@ -444,10 +472,39 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
 
         let mut best_score = -MATE;
         let mut best_move: Option<Move> = None;
-        for mv in moves {
+        for (move_index, mv) in moves.into_iter().enumerate() {
             let saved = self.advance_accumulator(board, mv);
             let undo = board.make_move(mv);
-            let (_, child_score) = self.negamax(board, depth - 1, -beta, -alpha, ply + 1);
+            // Late-move reductions: a late, quiet move is unlikely to be best, so
+            // search it shallower on a null window first; only if it raises alpha do we
+            // re-search at full depth. Captures, promotions, checks, the TT move, the
+            // first LMR_THRESHOLD moves, and in-check nodes keep full depth — the
+            // re-search is what makes this safe where null-move pruning is not.
+            let gives_check = in_check(board);
+            let reduction = if self.lmr
+                && depth >= 3
+                && move_index >= LMR_THRESHOLD
+                && !is_in_check
+                && !gives_check
+                && !mv.is_capture()
+                && mv.promotion().is_none()
+                && Some(mv) != tt_move
+            {
+                lmr_reduction(depth, move_index)
+            } else {
+                0
+            };
+            let (_, child_score) = if reduction > 0 {
+                let (_, scout) =
+                    self.negamax(board, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1);
+                if -scout > alpha {
+                    self.negamax(board, depth - 1, -beta, -alpha, ply + 1)
+                } else {
+                    (None, scout)
+                }
+            } else {
+                self.negamax(board, depth - 1, -beta, -alpha, ply + 1)
+            };
             board.unmake_move(mv, undo);
             self.restore_accumulator(saved);
             if self.stopped {
