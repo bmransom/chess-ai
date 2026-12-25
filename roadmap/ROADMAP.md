@@ -198,3 +198,15 @@ order moves on demand.
 | Work | Status | Spec | Depends on |
 |---|---|---|---|
 | Legality, checks, lazy accumulator, move picker: 2.6× node rate with the net, +218 Elo [+164, +283] at 200 ms (@branransom) | Done | [search-speed](specs/search-speed/design.md) | Draw detection |
+
+### Epic 10 — Net retrain
+
+The shipped net learned from mislabeled positions: about one label in five scored a move
+other than the best. Fix the labels, filter the positions, then add output buckets and
+width. Each net changes one thing and ships only if it beats the last.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Correct labels, with a control net (@branransom) | Planned | [net-retrain](specs/net-retrain/design.md) | NNUE evaluation |
+| Filter positions a static evaluation cannot judge (@branransom) | Planned | [net-retrain](specs/net-retrain/design.md) | Correct labels, with a control net |
+| Output buckets, then width 512 (@branransom) | Planned | [net-retrain](specs/net-retrain/design.md) | Filter positions a static evaluation cannot judge |
