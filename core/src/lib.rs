@@ -9,6 +9,7 @@ mod attacks;
 mod board;
 mod chess_move;
 mod eval;
+mod exchange;
 mod movegen;
 mod movesort;
 mod nnue;

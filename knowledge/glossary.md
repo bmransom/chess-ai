@@ -69,6 +69,7 @@ field, and record must fit. The chess logic lives in the Rust core
 | Principal-variation search | Full window for the first move, null-window scouts for the rest, re-searching a scout that lands inside the window | `pvs` | |
 | Null-move pruning | Passing the move to prove a position already exceeds beta, then pruning it | `null_move` | |
 | Late-move reductions | Searching late quiet moves at reduced depth, re-searching any that beat alpha | `lmr`, `lmr_reduction` | |
+| Static exchange evaluation (SEE) | The material a move wins or loses once both sides make every worthwhile recapture on its target square | `static_exchange` | |
 | Zugzwang guard | Disabling null-move pruning when the side to move has only king and pawns | `has_non_pawn_material` | |
 | Threefold repetition | The same position occurring three times, a draw; one repeat inside the search counts | `is_draw`, `game_history` | |
 | Insufficient material | Neither side can give checkmate by any sequence of moves, a draw | `has_insufficient_material` | |
@@ -106,7 +107,7 @@ field, and record must fit. The chess logic lives in the Rust core
 Bitboard, magic bitboard, make/unmake, piece-square table, tapered evaluation,
 game phase, PeSTO, king safety, mobility, the doubled/isolated/passed pawn terms,
 negamax, iterative deepening, the triangular PV-table, principal-variation search,
-null-move pruning, late-move reductions, the zugzwang guard,
+null-move pruning, late-move reductions, static exchange evaluation, the zugzwang guard,
 threefold repetition, insufficient material, the pinned piece, discovered check, mate
 scores, the centipawn, and the killer and history heuristics follow
 [Chess Programming Wiki](https://www.chessprogramming.org/) conventions; Score

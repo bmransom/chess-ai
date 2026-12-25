@@ -7,8 +7,8 @@ description: Null-move pruning before the move loop and late-move reductions ins
 
 # Search pruning — design
 
-Both techniques live in `negamax` (`core/src/search.rs`); quiescence (`depth ≤ 0`)
-is untouched. The current move loop recurses every move at `depth - 1` with no
+Null-move pruning and LMR live in `negamax` (`core/src/search.rs`) above the horizon;
+[skipping losing exchanges](#skipping-losing-exchanges) prunes quiescence (`depth ≤ 0`). The current move loop recurses every move at `depth - 1` with no
 reductions — that is the EBF ~3–6 we are fixing.
 
 ## Findings: the techniques need PVS underneath
@@ -65,6 +65,28 @@ PVS, LMR, and null-move are on by default. Each sits behind an env toggle
 A/B'd against the build below it. LMR is inert without PVS. Two determinism tests
 guard the single-threaded path: one records the default search, the other proves that
 all toggles off still reproduces the original plain alpha-beta engine.
+
+## Skipping losing exchanges
+
+Quiescence searched every capture and check, including a queen taking a defended pawn.
+Static exchange evaluation (`core/src/exchange.rs`) settles the recaptures on the target
+square without playing a move; quiescence skips any move that loses material by it.
+
+- In check nothing is skipped: there is no standing pat to fall back on.
+- Quiescence now starts from the stand-pat score. Before, a side whose only capture was
+  bad was scored as if forced to play it.
+- Pins are ignored, as in most engines.
+- `BRANDO_SEE=0` disables it.
+
+Over 24 openings to depth 9 the tree shrank from 21.8M to 9.5M nodes. SPRT `[-10, +5]`
+at 200 ms per move with the net, measured 2026-12-24:
+
+| Match | Elo | Pairs | Verdict |
+|---|---|---|---|
+| Skip losing captures and checks vs the previous build | +81 [+43, +121] | 120 | accept-H1 |
+| Skip losing captures and checks vs losing captures only | +99 [+58, +144] | 97 | accept-H1 |
+
+Both estimates run high because the SPRT stopped early.
 
 ## Null-move pruning
 

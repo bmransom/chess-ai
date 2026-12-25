@@ -11,6 +11,7 @@ Add a `## YYYY-MM-DD` heading (newest first) with `- **Creation**` / `- **Update
   null-move pruning, late-move reductions, zugzwang guard) with provenance.
 - **Update** — `glossary`: added threefold repetition and insufficient material.
 - **Update** — `glossary`: added pinned piece, discovered check, and move picker.
+- **Update** — `glossary`: added static exchange evaluation.
 
 ## 2026-06-20
 

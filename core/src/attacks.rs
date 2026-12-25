@@ -308,7 +308,16 @@ pub fn slider_blockers(board: &Board, king: Square, by: Color) -> Bitboard {
 
 /// The pieces of color `by` that attack `square`.
 pub fn attackers_of(board: &Board, square: Square, by: Color) -> Bitboard {
-    let occupancy = board.occupied();
+    attackers_through(board, square, by, board.occupied())
+}
+
+/// `attackers_of` with sliders blocked by `occupancy` instead of the board's.
+pub fn attackers_through(
+    board: &Board,
+    square: Square,
+    by: Color,
+    occupancy: Bitboard,
+) -> Bitboard {
     let queens = board.pieces(by, PieceType::Queen);
     (pawn_attacks(by.opponent(), square) & board.pieces(by, PieceType::Pawn))
         | (knight_attacks(square) & board.pieces(by, PieceType::Knight))

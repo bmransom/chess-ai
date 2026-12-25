@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::board::Board;
 use crate::chess_move::Move;
 use crate::eval;
+use crate::exchange::static_exchange;
 use crate::movegen::has_legal_move;
 use crate::movesort::{
     get_moves_to_dequiet, history_index, in_check, prioritize_legal_moves, OrderingContext,
@@ -137,6 +138,9 @@ pub struct Searcher<'a, Tt: TranspositionTable> {
     /// null-move need. On by default; `BRANDO_PVS=0` disables it. With all three
     /// off the move loop is plain full-window alpha-beta.
     pvs: bool,
+    /// Whether quiescence skips moves that lose material by static exchange
+    /// evaluation. On by default; `BRANDO_SEE=0` disables it.
+    skip_losing_exchanges: bool,
 }
 
 impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
@@ -191,15 +195,17 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             null_move: toggle_enabled("BRANDO_NULL_MOVE"),
             lmr: toggle_enabled("BRANDO_LMR"),
             pvs: toggle_enabled("BRANDO_PVS"),
+            skip_losing_exchanges: toggle_enabled("BRANDO_SEE"),
         }
     }
 
-    /// Set all three search-pruning toggles, overriding the environment.
+    /// Set every search-pruning toggle, overriding the environment.
     #[cfg(test)]
     fn with_pruning(mut self, enabled: bool) -> Searcher<'a, Tt> {
         self.null_move = enabled;
         self.lmr = enabled;
         self.pvs = enabled;
+        self.skip_losing_exchanges = enabled;
         self
     }
 
@@ -473,6 +479,7 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             }
         }
 
+        let mut best_score = -MATE;
         let moves = if depth <= 0 {
             let perspective = if board.side_to_move() == Color::White {
                 1
@@ -485,6 +492,7 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
                     return (None, beta);
                 }
                 alpha = alpha.max(stand_pat);
+                best_score = stand_pat; // declining every capture is always an option
             }
             if depth < QUIESCENCE_FLOOR {
                 return (None, stand_pat);
@@ -498,9 +506,17 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             prioritize_legal_moves(board, &self.ordering_context(ply)).first(tt_move)
         };
 
-        let mut best_score = -MATE;
         let mut best_move: Option<Move> = None;
         for (move_index, mv) in moves.enumerate() {
+            // A capture or check that loses material rarely beats standing pat. When in
+            // check there is no standing pat, so every evasion is searched.
+            if self.skip_losing_exchanges
+                && depth <= 0
+                && !is_in_check
+                && static_exchange(board, mv) < 0
+            {
+                continue;
+            }
             if let Some(accumulators) = &mut self.accumulators {
                 accumulators.push(board, mv);
             }
@@ -1207,17 +1223,17 @@ mod tests {
 
     #[test]
     fn threads_one_search_is_bit_identical() {
-        // Recorded when PVS, LMR, and null-move pruning became the default. Any
-        // change to the search tree shows up here and must be re-recorded.
+        // Recorded when quiescence began skipping losing exchanges. Any change to the
+        // search tree shows up here and must be re-recorded.
         assert_baseline(
             true,
             &[
-                ("e2e4", 20_000),
+                ("g1f3", 20_002), // PVS re-searches count nodes past the stop
                 ("b1c3", 20_000),
-                ("f8f7", 20_001), // a PVS re-search counts one node past the stop
-                ("h7h8", 2_630),
+                ("f8f7", 20_000),
+                ("h7h8", 438),
                 ("a1c1", 20_000),
-                ("f6a6", 209),
+                ("f6a6", 135),
             ],
         );
     }
@@ -1449,5 +1465,41 @@ mod tests {
         ] {
             assert_eq!(search_with_history(fen, &[], 4).score, 0, "{fen}");
         }
+    }
+
+    // --- Quiescence ---
+
+    #[test]
+    fn quiescence_may_decline_a_bad_capture() {
+        // White's only capture loses the knight to e6xd5, or takes the last pawn and
+        // reaches a dead draw. White need not play it, so each position is worth its
+        // static evaluation.
+        for fen in [
+            "4k3/8/4p3/3p4/8/2N5/8/4K3 w - - 0 1",
+            "8/8/4k3/3p4/8/1B6/8/4K3 w - - 0 1",
+        ] {
+            let (mut board, table) = searcher_for(fen);
+            let static_score = eval::evaluate(&board);
+            let mut searcher = Searcher::new(&table);
+            let (_, score) = searcher.negamax(&mut board, 0, -MATE, MATE, 1);
+            assert_eq!(score, static_score, "{fen}");
+        }
+    }
+
+    #[test]
+    fn quiescence_skips_losing_exchanges_unless_in_check() {
+        fn nodes(fen: &str, enabled: bool) -> u64 {
+            let (mut board, table) = searcher_for(fen);
+            let mut searcher = Searcher::new(&table).with_pruning(enabled);
+            searcher.negamax(&mut board, 0, -MATE, MATE, 1);
+            searcher.nodes
+        }
+        // Nxd5 loses the knight: the capture is never searched.
+        let losing_capture = "4k3/8/4p3/3p4/8/2N5/8/4K3 w - - 0 1";
+        assert_eq!(nodes(losing_capture, true), 1);
+        assert!(nodes(losing_capture, false) > 1);
+        // In check, the only legal move, Rf1, is searched though it loses the rook.
+        let in_check = "4k3/8/8/8/8/5R2/6PP/4r2K w - - 0 1";
+        assert!(nodes(in_check, true) > 1);
     }
 }
