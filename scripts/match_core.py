@@ -77,6 +77,12 @@ def game_result(board):
     return None
 
 
+def white_score(board):
+    """White's score for the game so far: 1.0 win, 0.0 loss, 0.5 for a draw or a
+    game stopped by a move cap."""
+    return {"1-0": 1.0, "0-1": 0.0}.get(game_result(board), 0.5)
+
+
 def write_progress(progress, message):
     if progress is not None:
         print(message, file=progress, flush=True)

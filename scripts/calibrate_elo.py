@@ -20,6 +20,9 @@ from pathlib import Path
 import chess
 import chess.engine
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from match_core import game_result, white_score  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 BRANDOBOT = [sys.executable, str(ROOT / "src" / "main.py")]
 STOCKFISH = str(ROOT / "bin" / "stockfish")
@@ -40,13 +43,10 @@ def load_openings(path, count, seed):
 def play(white, black, opening, limit, max_plies, game_id):
     """One game; return White's score (1.0 / 0.5 / 0.0)."""
     board = chess.Board(opening)
-    while not board.is_game_over(claim_draw=True) and len(board.move_stack) < max_plies:
+    while game_result(board) is None and len(board.move_stack) < max_plies:
         engine = white if board.turn == chess.WHITE else black
         board.push(engine.play(board, limit, game=game_id).move)
-    outcome = board.outcome(claim_draw=True)
-    if outcome is None or outcome.winner is None:
-        return 0.5
-    return 1.0 if outcome.winner == chess.WHITE else 0.0
+    return white_score(board)
 
 
 def implied_elo(level, score):

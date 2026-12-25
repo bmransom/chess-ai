@@ -11,7 +11,9 @@ import chess.engine
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import calibrate_elo  # noqa: E402
 import epd_suite  # noqa: E402
+import gen_data  # noqa: E402
 import match_core  # noqa: E402
 import selfplay  # noqa: E402
 import sprt  # noqa: E402
@@ -26,7 +28,7 @@ class ScriptedEngine:
     def __init__(self, moves):
         self.moves = iter(moves)
 
-    def play(self, _board, _limit):
+    def play(self, _board, _limit, **_options):
         return PlayedMove(next(self.moves))
 
 
@@ -130,6 +132,17 @@ def test_a_third_occurrence_draws_the_game():
 def test_the_fifty_move_rule_draws_the_game():
     played = play_scripted(ROOK_UP.replace(" 0 1", " 99 80"), ["d1d8", "e5f6"])
     assert (played.result, len(played.moves)) == ("1/2-1/2", 1)
+
+
+def test_calibration_and_data_generation_use_the_same_draw_rule():
+    # After seven plies Black could repeat a position a third time. It steps away and
+    # is mated, which must score a win for White, not a draw.
+    fen = "7k/8/6K1/8/8/8/8/R7 w - - 0 1"
+    moves = "a1b1 h8g8 b1a1 g8h8 a1b1 h8g8 b1a1 g8f8 a1c1 f8g8 c1c8".split()
+    white, black = ScriptedEngine(moves[0::2]), ScriptedEngine(moves[1::2])
+    assert calibrate_elo.play(white, black, fen, None, 100, 0) == 1.0
+    _quiet, wdl = gen_data.play_game(ScriptedEngine(moves), fen, 1, 100)
+    assert wdl == 1.0
 
 
 def test_adjudicator_resigns_a_won_position():
