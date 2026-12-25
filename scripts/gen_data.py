@@ -24,6 +24,7 @@ import chess.engine
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from label import is_quiet, open_teacher, teacher_eval  # noqa: E402
+from match_core import game_result, white_score  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = [sys.executable, str(ROOT / "src" / "main.py")]
@@ -46,16 +47,11 @@ def play_game(engine, opening, play_depth, max_plies):
     WDL from White's view (1.0 win, 0.5 draw, 0.0 loss)."""
     board = chess.Board(opening)
     quiet = []
-    while not board.is_game_over(claim_draw=True) and len(board.move_stack) < max_plies:
+    while game_result(board) is None and len(board.move_stack) < max_plies:
         if is_quiet(board):
             quiet.append(board.fen())
         board.push(engine.play(board, chess.engine.Limit(depth=play_depth)).move)
-    outcome = board.outcome(claim_draw=True)
-    if outcome is None or outcome.winner is None:
-        wdl = 0.5
-    else:
-        wdl = 1.0 if outcome.winner == chess.WHITE else 0.0
-    return quiet, wdl
+    return quiet, white_score(board)
 
 
 def main():

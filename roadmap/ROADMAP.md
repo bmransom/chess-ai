@@ -144,3 +144,69 @@ integration, is the dominant cost.
 | Incremental accumulator — make/unmake deltas, refresh == incremental, node rate (@bmransom, `feat/nnue-eval`) | Done | [nnue-eval](specs/nnue-eval/design.md) | Borrow the architecture |
 | Measure strength — SPRT vs the PeSTO build: net #3 +115 Elo [+91, +141], accept-H1 (@bmransom, `feat/nnue-eval`) | Done | [nnue-eval](specs/nnue-eval/design.md) | Training pipeline, Incremental accumulator, Fair-match harness + acceptance rule |
 | Docs + glossary + board | Planned | [nnue-eval](specs/nnue-eval/design.md) | Measure strength |
+
+### Epic 6 — Parallel search
+
+Add Lazy SMP — N worker searches sharing one transposition table — so the engine
+deepens within the same time budget. The single-threaded path stays the default
+and bit-identical (the fair-match harness's deterministic basis); the parallel
+speedup is measured at a time control. The TT backend is a monomorphized generic,
+not a runtime strategy.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Generic TranspositionTable backend (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Rust engine core |
+| Lockless atomic table (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Generic TranspositionTable backend |
+| Lazy SMP coordinator (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Lockless atomic table |
+| Threads option + configurable Hash + seam guards (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Lazy SMP coordinator |
+| Measure (time-control SPRT) + docs: Threads=4 vs 1, +128 Elo [+87, +172] at 200 ms (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Epic 7 (Done) |
+
+### Epic 7 — Search pruning
+
+Add null-move pruning and late-move reductions — the two selective-search
+techniques the basic alpha-beta lacks — so the search reaches depth 12+ (from
+depth 6) in the same time and plays materially stronger. This is the dominant
+strength lever and the prerequisite that unblocks Epic 6: Lazy SMP measured ≤0
+because the search is depth-starved. Each technique is gated by its own
+time-control SPRT and kept only if it gains Elo.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Null-move pruning (+ `Board` null-move) (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Rust engine core |
+| Principal-variation search + late-move reductions (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Null-move pruning |
+| Measure + docs + re-baseline: +185 Elo [+132, +248] with the net, +87 [+49, +127] on PeSTO (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Principal-variation search + late-move reductions |
+| Skip losing exchanges in quiescence (static exchange evaluation): +81 Elo [+43, +121] at 200 ms (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Measure + docs + re-baseline |
+| Futility + reverse futility pruning: +136 Elo [+91, +185] and +15 [−4, +33] at 200 ms (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Skip losing exchanges in quiescence |
+
+### Epic 8 — Draw detection
+
+Let the search see the draws it was blind to: repetition of the game's own positions,
+stalemate at the horizon, and insufficient material. Without this the engine repeated
+moves in won games. Found while researching endgame play.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Game history + repetition, dead draws, startup warm-up (@branransom) | Done | [draw-detection](specs/draw-detection/design.md) | Search pruning |
+| Measure + docs: +81 Elo [+45, +120] (@branransom) | Done | [draw-detection](specs/draw-detection/design.md) | Game history + repetition, dead draws, startup warm-up |
+
+### Epic 9 — Search speed
+
+Raise the node rate without changing the search tree: decide legality and checks
+without playing moves, update the accumulator only when a position is evaluated, and
+order moves on demand.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Legality, checks, lazy accumulator, move picker: 2.6× node rate with the net, +218 Elo [+164, +283] at 200 ms (@branransom) | Done | [search-speed](specs/search-speed/design.md) | Draw detection |
+
+### Epic 10 — Net retrain
+
+The shipped net learned from mislabeled positions: about one label in five scored a move
+other than the best. Fix the labels, filter the positions, then add output buckets and
+width. Each net changes one thing and ships only if it beats the last.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Correct labels, with a control net (@branransom) | Planned | [net-retrain](specs/net-retrain/design.md) | NNUE evaluation |
+| Filter positions a static evaluation cannot judge (@branransom) | Planned | [net-retrain](specs/net-retrain/design.md) | Correct labels, with a control net |
+| Output buckets, then width 512 (@branransom) | Planned | [net-retrain](specs/net-retrain/design.md) | Filter positions a static evaluation cannot judge |

@@ -76,6 +76,48 @@ def search_position(uci_session, go_args):
     uci_session["returncode"] = result.returncode
 
 
+@when(
+    parsers.re(r'it searches "(?P<fen>[^"]+)" with "(?P<go_args>[^"]+)"')
+)
+def search_fen(uci_session, fen, go_args):
+    result = run_engine(f"position fen {fen}\ngo {go_args}\nquit\n")
+    uci_session["stdout"] = result.stdout
+    uci_session["returncode"] = result.returncode
+
+
+@when(parsers.parse('it searches "{fen}" after "{moves}" with "{go_args}"'))
+def search_after_moves(uci_session, fen, moves, go_args):
+    result = run_engine(f"position fen {fen} moves {moves}\ngo {go_args}\nquit\n")
+    uci_session["stdout"] = result.stdout
+    uci_session["returncode"] = result.returncode
+    board = chess.Board(fen)
+    for move in moves.split():
+        board.push_uci(move)
+    uci_session["board"] = board
+
+
+@then("its move does not repeat the position a third time")
+def avoids_threefold(uci_session):
+    assert uci_session["returncode"] == 0, uci_session
+    move = re.search(r"bestmove (\S+)", uci_session["stdout"]).group(1)
+    board = uci_session["board"]
+    board.push_uci(move)
+    assert not board.is_repetition(3), f"{move} repeats the position a third time"
+
+
+@then(parsers.parse("it reaches at least depth {minimum:d}"))
+def reaches_depth(uci_session, minimum):
+    assert uci_session["returncode"] == 0, uci_session
+    match = re.search(r"info depth (\d+)", uci_session["stdout"])
+    assert match and int(match.group(1)) >= minimum, uci_session["stdout"]
+
+
+@then(parsers.parse('it plays "{move}"'))
+def plays_move(uci_session, move):
+    assert uci_session["returncode"] == 0, uci_session
+    assert f"bestmove {move}" in uci_session["stdout"], uci_session["stdout"]
+
+
 @then("it reports a principal variation")
 def reports_principal_variation(uci_session):
     assert uci_session["returncode"] == 0, uci_session

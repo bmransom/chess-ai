@@ -11,7 +11,9 @@ import chess.engine
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import calibrate_elo  # noqa: E402
 import epd_suite  # noqa: E402
+import gen_data  # noqa: E402
 import match_core  # noqa: E402
 import selfplay  # noqa: E402
 import sprt  # noqa: E402
@@ -26,7 +28,7 @@ class ScriptedEngine:
     def __init__(self, moves):
         self.moves = iter(moves)
 
-    def play(self, _board, _limit):
+    def play(self, _board, _limit, **_options):
         return PlayedMove(next(self.moves))
 
 
@@ -104,6 +106,61 @@ def test_selfplay_reports_move_progress_before_and_after_engine_calls():
     assert lines[1].startswith("game 3 ply 1 white played e2e4 in ")
     assert lines[2] == "game 3 ply 2 black thinking..."
     assert lines[3].startswith("game 3 ply 2 black played e7e5 in ")
+
+
+ROOK_UP = "8/8/8/4k3/8/4K3/8/3R4 w - - 0 1"
+SHUFFLE = "d1d8 e5f6 d8d1 f6e5 d1d8 e5f6 d8d1 f6e5".split()
+
+
+def play_scripted(fen, moves):
+    white, black = ScriptedEngine(moves[0::2]), ScriptedEngine(moves[1::2])
+    return match_core.play_game(white, black, fen, None, len(moves))
+
+
+def test_an_available_repetition_does_not_end_the_game():
+    # After seven plies Black could repeat the opening position a third time. It
+    # plays another move instead, so the game goes on.
+    played = play_scripted(ROOK_UP, SHUFFLE[:7] + ["f6e7"])
+    assert len(played.moves) == 8
+
+
+def test_a_third_occurrence_draws_the_game():
+    played = play_scripted(ROOK_UP, SHUFFLE + ["d1d2"])
+    assert (played.result, len(played.moves)) == ("1/2-1/2", 8)
+
+
+def test_the_fifty_move_rule_draws_the_game():
+    played = play_scripted(ROOK_UP.replace(" 0 1", " 99 80"), ["d1d8", "e5f6"])
+    assert (played.result, len(played.moves)) == ("1/2-1/2", 1)
+
+
+def test_data_generation_uses_the_same_draw_rule():
+    # After seven plies Black could repeat a position a third time. It steps away and
+    # is mated, which must score a win for White, not a draw.
+    fen = "7k/8/6K1/8/8/8/8/R7 w - - 0 1"
+    moves = "a1b1 h8g8 b1a1 g8h8 a1b1 h8g8 b1a1 g8f8 a1c1 f8g8 c1c8".split()
+    _quiet, wdl = gen_data.play_game(ScriptedEngine(moves), fen, 1, 100)
+    assert wdl == 1.0
+
+
+def test_calibration_recovers_the_rating_behind_the_scores():
+    levels = [2600, 2800, 3000]
+    scores = [(level, calibrate_elo.expected_score(2700, level)) for level in levels]
+    assert abs(calibrate_elo.fit_elo(scores) - 2700) < 1
+    # A quarter of the points against one level is 191 Elo below it.
+    assert abs(calibrate_elo.fit_elo([(2800, 0.5), (2800, 0.0)]) - 2609) < 1
+
+
+def test_calibration_interval_brackets_the_fit():
+    scores = [(2600, 1.0), (2600, 0.5), (2800, 0.5), (2800, 0.0), (2800, 1.0)] * 5
+    low, high = calibrate_elo.elo_interval(scores, samples=200)
+    assert low < calibrate_elo.fit_elo(scores) < high
+
+
+def test_calibration_counts_points_from_brandobots_side():
+    won, lost = match_core.GameResult("1-0", []), match_core.GameResult("0-1", [])
+    assert calibrate_elo.bot_points(won, won) == (1.0, 0.0)
+    assert calibrate_elo.bot_points(lost, lost) == (0.0, 1.0)
 
 
 def test_adjudicator_resigns_a_won_position():
