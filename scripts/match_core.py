@@ -65,6 +65,18 @@ def white_relative_cp(score):
     return score.white().score(mate_score=MATE_CP)
 
 
+def game_result(board):
+    """The result string once the game is over, else None. A repetition or the
+    fifty-move rule draws only when it has happened on the board. python-chess's
+    `claim_draw=True` also ends the game when a legal move *would* repeat, which
+    scores a draw for a winning side that would never play that move."""
+    if board.is_game_over():
+        return board.result()
+    if board.is_repetition(3) or board.halfmove_clock >= 100:
+        return "1/2-1/2"
+    return None
+
+
 def write_progress(progress, message):
     if progress is not None:
         print(message, file=progress, flush=True)
@@ -100,7 +112,7 @@ def play_game(
         play_kwargs["info"] = chess.engine.INFO_SCORE
     moves = []
     verdict = None
-    while not board.is_game_over(claim_draw=True) and len(moves) < max_moves:
+    while game_result(board) is None and len(moves) < max_moves:
         ply = len(moves) + 1
         side = color_name(board.turn)
         if progress_mode == "move":
@@ -129,9 +141,7 @@ def play_game(
             if verdict is not None:
                 break
     if verdict is None:
-        verdict = board.result(claim_draw=True)
-        if verdict == "*":
-            verdict = "1/2-1/2"
+        verdict = game_result(board) or "1/2-1/2"  # the move cap scores a draw
     return GameResult(verdict, moves)
 
 

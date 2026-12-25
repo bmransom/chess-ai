@@ -27,3 +27,7 @@ Add a row for every gate.
 | EPD tactical suite | `scripts/epd_suite.py <suite>` | tactical-strength regressions (solve-rate) | manual |
 | Self-play Elo | `scripts/selfplay.py` | a fixed-N Elo strength delta vs a baseline | manual |
 | Fair-match SPRT | `scripts/sprt.py` | a bounded-error keep/drop verdict on an eval term | manual |
+
+Match results up to and including search pruning (Epic 7) used a looser draw rule: a
+game ended when the side to move *could* repeat a position a third time. `match_core.py`
+now waits for the third occurrence. Do not compare Elo figures across that change.

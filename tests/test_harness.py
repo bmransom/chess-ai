@@ -106,6 +106,32 @@ def test_selfplay_reports_move_progress_before_and_after_engine_calls():
     assert lines[3].startswith("game 3 ply 2 black played e7e5 in ")
 
 
+ROOK_UP = "8/8/8/4k3/8/4K3/8/3R4 w - - 0 1"
+SHUFFLE = "d1d8 e5f6 d8d1 f6e5 d1d8 e5f6 d8d1 f6e5".split()
+
+
+def play_scripted(fen, moves):
+    white, black = ScriptedEngine(moves[0::2]), ScriptedEngine(moves[1::2])
+    return match_core.play_game(white, black, fen, None, len(moves))
+
+
+def test_an_available_repetition_does_not_end_the_game():
+    # After seven plies Black could repeat the opening position a third time. It
+    # plays another move instead, so the game goes on.
+    played = play_scripted(ROOK_UP, SHUFFLE[:7] + ["f6e7"])
+    assert len(played.moves) == 8
+
+
+def test_a_third_occurrence_draws_the_game():
+    played = play_scripted(ROOK_UP, SHUFFLE + ["d1d2"])
+    assert (played.result, len(played.moves)) == ("1/2-1/2", 8)
+
+
+def test_the_fifty_move_rule_draws_the_game():
+    played = play_scripted(ROOK_UP.replace(" 0 1", " 99 80"), ["d1d8", "e5f6"])
+    assert (played.result, len(played.moves)) == ("1/2-1/2", 1)
+
+
 def test_adjudicator_resigns_a_won_position():
     adjudicator = match_core.Adjudicator(resign_cp=900, resign_plies=3)
     assert adjudicator.update(10, 1000) is None

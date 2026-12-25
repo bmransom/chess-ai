@@ -55,7 +55,7 @@ bounds `[-10, +5]`). Candidate and baseline differ only in this change; both use
 NNUE evaluation and search pruning, at 200 ms per move from the UHO book. The estimate
 runs high because the SPRT stopped early.
 
-The match counted a repetition only once a position had occurred three times.
-`scripts/match_core.py` still ends a game as soon as the side to move could repeat, so
-its draw rate runs high; results recorded with it are comparable with each other, not
-with this one.
+The match counted a repetition only once a position had occurred three times. Results up
+to and including search pruning ended a game as soon as the side to move *could* repeat,
+which inflated draws. They are comparable with each other, not with this one or later
+ones. `scripts/match_core.py` now applies the strict rule.
