@@ -5,6 +5,11 @@
 Changes to the knowledge base, newest first. A reserved OKF file — no frontmatter.
 Add a `## YYYY-MM-DD` heading (newest first) with `- **Creation**` / `- **Update**` entries.
 
+## 2026-12-24
+
+- **Update** — `glossary`: added the search-pruning terms (principal-variation search,
+  null-move pruning, late-move reductions, zugzwang guard) with provenance.
+
 ## 2026-06-20
 
 - **Update** — `glossary`: added the evaluation terms (king safety, mobility,

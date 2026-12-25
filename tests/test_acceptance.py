@@ -76,6 +76,19 @@ def search_position(uci_session, go_args):
     uci_session["returncode"] = result.returncode
 
 
+@when(parsers.parse('it searches "{fen}" with "{go_args}"'))
+def search_fen(uci_session, fen, go_args):
+    result = run_engine(f"position fen {fen}\ngo {go_args}\nquit\n")
+    uci_session["stdout"] = result.stdout
+    uci_session["returncode"] = result.returncode
+
+
+@then(parsers.parse('it plays "{move}"'))
+def plays_move(uci_session, move):
+    assert uci_session["returncode"] == 0, uci_session
+    assert f"bestmove {move}" in uci_session["stdout"], uci_session["stdout"]
+
+
 @then("it reports a principal variation")
 def reports_principal_variation(uci_session):
     assert uci_session["returncode"] == 0, uci_session

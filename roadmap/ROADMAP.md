@@ -158,5 +158,20 @@ not a runtime strategy.
 | Generic TranspositionTable backend (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Rust engine core |
 | Lockless atomic table (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Generic TranspositionTable backend |
 | Lazy SMP coordinator (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Lockless atomic table |
-| Threads option + seam guards (@branransom) | Ready | [parallel-search](specs/parallel-search/design.md) | Lazy SMP coordinator |
-| Measure (time-control SPRT) + docs (@branransom) | Planned | [parallel-search](specs/parallel-search/design.md) | Threads option + seam guards, Fair-match harness + acceptance rule |
+| Threads option + configurable Hash + seam guards (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Lazy SMP coordinator |
+| Measure (time-control SPRT) + docs (@branransom) | Ready | [parallel-search](specs/parallel-search/design.md) | Epic 7 (Done) — the depth-starved search measured ≤0 Elo; re-measure now that `movetime 6000` reaches depth 10–18 |
+
+### Epic 7 — Search pruning
+
+Add null-move pruning and late-move reductions — the two selective-search
+techniques the basic alpha-beta lacks — so the search reaches depth 12+ (from
+depth 6) in the same time and plays materially stronger. This is the dominant
+strength lever and the prerequisite that unblocks Epic 6: Lazy SMP measured ≤0
+because the search is depth-starved. Each technique is gated by its own
+time-control SPRT and kept only if it gains Elo.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Null-move pruning (+ `Board` null-move) (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Rust engine core |
+| Principal-variation search + late-move reductions (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Null-move pruning |
+| Measure + docs + re-baseline: +185 Elo [+132, +248] with the net, +87 [+49, +127] on PeSTO (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Principal-variation search + late-move reductions |

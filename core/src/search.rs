@@ -52,6 +52,12 @@ fn lmr_reduction(depth: i32, move_index: usize) -> i32 {
     r.clamp(1, (depth - 2).max(1))
 }
 
+/// Whether a search-pruning toggle is on: the default, unless its environment
+/// variable is `0`. The toggles exist so a match can A/B one technique.
+fn toggle_enabled(variable: &str) -> bool {
+    std::env::var(variable).map_or(true, |value| value != "0")
+}
+
 /// The limits for one search. All times are milliseconds.
 #[derive(Clone, Copy, Default)]
 pub struct SearchLimits {
@@ -114,11 +120,16 @@ pub struct Searcher<'a, Tt: TranspositionTable> {
     /// the search root when a net is loaded, then advanced and restored around
     /// each make/unmake so leaf evaluation needs no full refresh.
     accumulator: Option<Accumulator>,
-    /// Whether null-move pruning is enabled. A measurement toggle (env
-    /// `BRANDO_NULL_MOVE=0` disables it) so an SPRT can A/B it against the base.
+    /// Whether null-move pruning is enabled. On by default; `BRANDO_NULL_MOVE=0`
+    /// disables it so an SPRT can A/B it.
     null_move: bool,
-    /// Whether late-move reductions are enabled (env `BRANDO_LMR=0` disables it).
+    /// Whether late-move reductions are enabled. On by default; `BRANDO_LMR=0`
+    /// disables them. They need `pvs` and are inert without it.
     lmr: bool,
+    /// Whether principal-variation search is enabled — the substrate LMR and
+    /// null-move need. On by default; `BRANDO_PVS=0` disables it. With all three
+    /// off the move loop is plain full-window alpha-beta.
+    pvs: bool,
 }
 
 impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
@@ -168,12 +179,19 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             pv_table: vec![Vec::new(); MAX_SEARCH_PLY],
             eval_net: None,
             accumulator: None,
-            // Default OFF: both reach greater depth but measured an Elo regression at
-            // this engine's shallow depths (the deeper tree is too thin to be sound).
-            // Kept behind toggles for future tuning; `=1` enables for an A/B.
-            null_move: std::env::var("BRANDO_NULL_MOVE").map_or(false, |value| value == "1"),
-            lmr: std::env::var("BRANDO_LMR").map_or(false, |value| value == "1"),
+            null_move: toggle_enabled("BRANDO_NULL_MOVE"),
+            lmr: toggle_enabled("BRANDO_LMR"),
+            pvs: toggle_enabled("BRANDO_PVS"),
         }
+    }
+
+    /// Set all three search-pruning toggles, overriding the environment.
+    #[cfg(test)]
+    fn with_pruning(mut self, enabled: bool) -> Searcher<'a, Tt> {
+        self.null_move = enabled;
+        self.lmr = enabled;
+        self.pvs = enabled;
+        self
     }
 
     /// Evaluate leaf positions with `net` instead of the hand-written
@@ -391,6 +409,11 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
 
         let original_alpha = alpha;
 
+        // A PV node has an open window; a null-window node (`beta - alpha == 1`) is
+        // non-PV. LMR and null-move are restricted to non-PV nodes, where over-pruning
+        // cannot corrupt the principal variation. Captured before the TT narrows it.
+        let is_pv = beta - alpha > 1;
+
         let stored_entry = self.transposition_table.probe(zobrist_key);
         if let Some(stored) = stored_entry {
             if stored.depth >= depth {
@@ -413,6 +436,8 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         // king-and-pawn endings (zugzwang breaks the "a free move only helps"
         // assumption), and against a mate-range beta (no mate from a pruned branch).
         if self.null_move
+            && !is_pv
+            && ply > 0
             && depth >= 3
             && !is_in_check
             && beta < MATE_THRESHOLD
@@ -476,13 +501,14 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             let saved = self.advance_accumulator(board, mv);
             let undo = board.make_move(mv);
             // Late-move reductions: a late, quiet move is unlikely to be best, so
-            // search it shallower on a null window first; only if it raises alpha do we
-            // re-search at full depth. Captures, promotions, checks, the TT move, the
-            // first LMR_THRESHOLD moves, and in-check nodes keep full depth — the
-            // re-search is what makes this safe where null-move pruning is not.
+            // search its scout shallower. Never the first move, the root, a capture,
+            // promotion, check, or the TT move — and only with PVS underneath, whose
+            // re-search recovers any reduced move that beats alpha (what makes it sound).
             let gives_check = in_check(board);
             let reduction = if self.lmr
+                && self.pvs
                 && depth >= 3
+                && ply > 0
                 && move_index >= LMR_THRESHOLD
                 && !is_in_check
                 && !gives_check
@@ -494,23 +520,31 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             } else {
                 0
             };
-            let (_, child_score) = if reduction > 0 {
-                let (_, scout) =
-                    self.negamax(board, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1);
-                if -scout > alpha {
-                    self.negamax(board, depth - 1, -beta, -alpha, ply + 1)
-                } else {
-                    (None, scout)
+            // PVS: the first move opens the window; later moves get a null-window scout
+            // (reduced if eligible), re-searched at full depth on a fail-high, then with
+            // the full window if it lands inside it (a new principal variation). With
+            // PVS off every move uses the full window — plain alpha-beta, the base.
+            let move_score = if self.pvs && depth > 0 && move_index > 0 {
+                let mut score = -self
+                    .negamax(board, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1)
+                    .1;
+                if score > alpha && reduction > 0 {
+                    score = -self
+                        .negamax(board, depth - 1, -alpha - 1, -alpha, ply + 1)
+                        .1;
                 }
+                if score > alpha && score < beta {
+                    score = -self.negamax(board, depth - 1, -beta, -alpha, ply + 1).1;
+                }
+                score
             } else {
-                self.negamax(board, depth - 1, -beta, -alpha, ply + 1)
+                -self.negamax(board, depth - 1, -beta, -alpha, ply + 1).1
             };
             board.unmake_move(mv, undo);
             self.restore_accumulator(saved);
             if self.stopped {
                 return (None, 0);
             }
-            let move_score = -child_score;
 
             if depth <= 0 && move_score >= beta {
                 return (best_move, beta);
@@ -1123,17 +1157,20 @@ mod tests {
         "r5rk/5p1p/5R2/4B3/8/8/7P/7K w",
     ];
 
-    fn determinism_baseline() -> Vec<(String, u64)> {
+    fn determinism_baseline(pruning: bool) -> Vec<(String, u64)> {
         DETERMINISM_POSITIONS
             .iter()
             .map(|fen| {
-                let result = run_search(
-                    fen,
-                    SearchLimits {
-                        max_depth: 64,
-                        node_limit: Some(20_000),
-                        ..Default::default()
-                    },
+                let (mut board, table) = searcher_for(fen);
+                let limits = SearchLimits {
+                    max_depth: 64,
+                    node_limit: Some(20_000),
+                    ..Default::default()
+                };
+                let result = Searcher::new(&table).with_pruning(pruning).search(
+                    &mut board,
+                    &limits,
+                    Instant::now(),
                 );
                 (
                     result.best_move.map(|mv| mv.to_uci()).unwrap_or_default(),
@@ -1143,24 +1180,47 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn threads_one_search_is_bit_identical() {
-        // Captured on the single-`&mut TranspositionTable` engine before the
-        // generic-TT refactor. `Searcher<ExclusiveTranspositionTable>`
-        // (Threads=1) must reproduce it.
-        let expected = [
-            ("b1c3", 20_000),
-            ("b1c3", 20_000),
-            ("f8f7", 20_000),
-            ("h7h8", 2_650),
-            ("a1c1", 20_000),
-            ("f6a6", 190),
-        ];
+    fn assert_baseline(pruning: bool, expected: &[(&str, u64)]) {
         let expected: Vec<(String, u64)> = expected
             .iter()
             .map(|(mv, nodes)| (mv.to_string(), *nodes))
             .collect();
-        assert_eq!(determinism_baseline(), expected);
+        assert_eq!(determinism_baseline(pruning), expected);
+    }
+
+    #[test]
+    fn threads_one_search_is_bit_identical() {
+        // Recorded when PVS, LMR, and null-move pruning became the default. Any
+        // change to the search tree shows up here and must be re-recorded.
+        assert_baseline(
+            true,
+            &[
+                ("e2e4", 20_000),
+                ("b1c3", 20_000),
+                ("f8f7", 20_001), // a PVS re-search counts one node past the stop
+                ("h7h8", 2_650),
+                ("a1c1", 20_000),
+                ("f6a6", 209),
+            ],
+        );
+    }
+
+    #[test]
+    fn pruning_off_is_the_plain_alpha_beta_engine() {
+        // Captured on the single-`&mut TranspositionTable` engine before the
+        // generic-TT refactor and before pruning. With the toggles off the search
+        // must still reproduce it, so an A/B baseline is the engine it claims to be.
+        assert_baseline(
+            false,
+            &[
+                ("b1c3", 20_000),
+                ("b1c3", 20_000),
+                ("f8f7", 20_000),
+                ("h7h8", 2_650),
+                ("a1c1", 20_000),
+                ("f6a6", 190),
+            ],
+        );
     }
 
     // --- Parallel search Wave 3: the Lazy SMP coordinator ---
