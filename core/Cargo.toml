@@ -18,3 +18,8 @@ pyo3 = "0.24"
 # maturin enables this when building the extension (see pyproject.toml); plain
 # `cargo test` leaves it off so the test binary links libpython and runs.
 extension-module = ["pyo3/extension-module"]
+
+[profile.release]
+# One codegen unit and whole-program LTO: slower to build, faster to search.
+codegen-units = 1
+lto = "fat"

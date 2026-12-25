@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 use crate::board::Board;
 use crate::chess_move::Move;
 use crate::eval;
-use crate::movegen::generate_legal;
+use crate::movegen::has_legal_move;
 use crate::movesort::{
     get_moves_to_dequiet, history_index, in_check, prioritize_legal_moves, OrderingContext,
     HISTORY_SIZE,
 };
-use crate::nnue::{Accumulator, Network};
+use crate::nnue::{AccumulatorStack, Network};
 use crate::tt::{Flag, HashEntry, TranspositionTable};
 use crate::types::Color;
 
@@ -123,10 +123,10 @@ pub struct Searcher<'a, Tt: TranspositionTable> {
     /// The NNUE network, when one is loaded; otherwise the hand-written
     /// evaluation is used. Selected once per search via [`Searcher::with_eval_net`].
     eval_net: Option<&'a Network>,
-    /// The maintained NNUE accumulator for the current position — initialized at
-    /// the search root when a net is loaded, then advanced and restored around
-    /// each make/unmake so leaf evaluation needs no full refresh.
-    accumulator: Option<Accumulator>,
+    /// The NNUE accumulators along the current line — started at the search root when
+    /// a net is loaded, then pushed and popped around each make/unmake so leaf
+    /// evaluation needs no full refresh.
+    accumulators: Option<AccumulatorStack>,
     /// Whether null-move pruning is enabled. On by default; `BRANDO_NULL_MOVE=0`
     /// disables it so an SPRT can A/B it.
     null_move: bool,
@@ -187,7 +187,7 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             skip_index: 0,
             pv_table: vec![Vec::new(); MAX_SEARCH_PLY],
             eval_net: None,
-            accumulator: None,
+            accumulators: None,
             null_move: toggle_enabled("BRANDO_NULL_MOVE"),
             lmr: toggle_enabled("BRANDO_LMR"),
             pvs: toggle_enabled("BRANDO_PVS"),
@@ -221,10 +221,11 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
     /// The white-positive static evaluation: the NNUE network when one is
     /// loaded, else the hand-written evaluation. Both share the sign convention,
     /// so the search seam is identical for either.
-    fn evaluate(&self, board: &Board) -> i32 {
+    fn evaluate(&mut self, board: &Board) -> i32 {
         match self.eval_net {
-            Some(net) => match &self.accumulator {
-                Some(accumulator) => {
+            Some(net) => match &mut self.accumulators {
+                Some(accumulators) => {
+                    let accumulator = accumulators.current(net);
                     let score = net.evaluate_accumulator(accumulator, board.side_to_move());
                     debug_assert_eq!(
                         score,
@@ -239,25 +240,6 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         }
     }
 
-    /// Advance the maintained accumulator for `mv` — `board` is the position
-    /// *before* the move — and return the prior accumulator to restore after
-    /// unmake. A no-op returning `None` when no net is loaded or no search
-    /// initialized one (e.g. the decision-tree scout), where evaluation falls back
-    /// to a full refresh.
-    fn advance_accumulator(&mut self, board: &Board, mv: Move) -> Option<Accumulator> {
-        let net = self.eval_net?;
-        let mut next = self.accumulator.as_ref()?.clone();
-        net.apply_move(&mut next, board, mv);
-        self.accumulator.replace(next)
-    }
-
-    /// Restore the accumulator saved by [`Searcher::advance_accumulator`].
-    fn restore_accumulator(&mut self, saved: Option<Accumulator>) {
-        if saved.is_some() {
-            self.accumulator = saved;
-        }
-    }
-
     /// Iteratively deepen within `limits` and return the best result. `now` is the
     /// search start; the clock is measured from it.
     pub fn search(
@@ -269,14 +251,12 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         self.deadline = compute_budget_ms(board.side_to_move(), limits)
             .map(|budget| now + Duration::from_millis(budget));
         self.node_limit = limits.node_limit;
-        self.accumulator = self.eval_net.map(|net| net.fresh_accumulator(board));
+        self.accumulators = self.eval_net.map(|net| AccumulatorStack::new(net, board));
         let max_depth = limits.max_depth.max(1) as i32;
 
         // Fallback so we always return a legal move, even if depth 1 is cut off.
         let mut result = SearchResult {
-            best_move: prioritize_legal_moves(board, &OrderingContext::empty())
-                .into_iter()
-                .next(),
+            best_move: prioritize_legal_moves(board, &OrderingContext::empty()).next(),
             score: 0,
             depth: 0,
             nodes: 0,
@@ -311,14 +291,12 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
     /// The best move searched to a fixed `depth`, no time limit. Used by the HTTP
     /// path and the tactical tests.
     pub fn best_move(&mut self, board: &mut Board, depth: i32) -> Option<Move> {
-        self.accumulator = self.eval_net.map(|net| net.fresh_accumulator(board));
+        self.accumulators = self.eval_net.map(|net| AccumulatorStack::new(net, board));
         let (best, _score) = self.negamax(board, depth, -MATE, MATE, 0);
         if best.is_some() {
             return best;
         }
-        prioritize_legal_moves(board, &OrderingContext::empty())
-            .into_iter()
-            .next()
+        prioritize_legal_moves(board, &OrderingContext::empty()).next()
     }
 
     /// Capture a decision tree `tree_depth` plies deep — the debug diagnostic.
@@ -333,7 +311,7 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             return Vec::new();
         }
         let moves = prioritize_legal_moves(board, &self.ordering_context(ply));
-        let mut nodes = Vec::with_capacity(moves.len());
+        let mut nodes = Vec::new();
         for mv in moves {
             let undo = board.make_move(mv);
             let (_, child_score) = self.negamax(board, search_depth - 1, -MATE, MATE, ply + 1);
@@ -415,7 +393,7 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         }
 
         let is_in_check = in_check(board);
-        let has_legal_move = !generate_legal(board).is_empty();
+        let has_legal_move = has_legal_move(board);
 
         if !has_legal_move && is_in_check {
             return (None, -(MATE - ply));
@@ -515,34 +493,33 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             if captures_and_checks.is_empty() {
                 return (None, stand_pat);
             }
-            order_tt_move_first(captures_and_checks, tt_move)
+            captures_and_checks.first(tt_move)
         } else {
-            order_tt_move_first(
-                prioritize_legal_moves(board, &self.ordering_context(ply)),
-                tt_move,
-            )
+            prioritize_legal_moves(board, &self.ordering_context(ply)).first(tt_move)
         };
 
         let mut best_score = -MATE;
         let mut best_move: Option<Move> = None;
-        for (move_index, mv) in moves.into_iter().enumerate() {
-            let saved = self.advance_accumulator(board, mv);
+        for (move_index, mv) in moves.enumerate() {
+            if let Some(accumulators) = &mut self.accumulators {
+                accumulators.push(board, mv);
+            }
             let undo = board.make_move(mv);
             // Late-move reductions: a late, quiet move is unlikely to be best, so
             // search its scout shallower. Never the first move, the root, a capture,
             // promotion, check, or the TT move — and only with PVS underneath, whose
             // re-search recovers any reduced move that beats alpha (what makes it sound).
-            let gives_check = in_check(board);
             let reduction = if self.lmr
                 && self.pvs
                 && depth >= 3
                 && ply > 0
                 && move_index >= LMR_THRESHOLD
                 && !is_in_check
-                && !gives_check
                 && !mv.is_capture()
                 && mv.promotion().is_none()
                 && Some(mv) != tt_move
+                && !in_check(board)
+            // the move is played: does it give check?
             {
                 lmr_reduction(depth, move_index)
             } else {
@@ -569,7 +546,9 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
                 -self.negamax(board, depth - 1, -beta, -alpha, ply + 1).1
             };
             board.unmake_move(mv, undo);
-            self.restore_accumulator(saved);
+            if let Some(accumulators) = &mut self.accumulators {
+                accumulators.pop();
+            }
             if self.stopped {
                 return (None, 0);
             }
@@ -793,17 +772,6 @@ fn value_from_tt(value: i32, ply: i32) -> i32 {
     }
 }
 
-/// Promote the transposition-table move to the front, preserving the order of the
-/// rest.
-fn order_tt_move_first(mut moves: Vec<Move>, tt_move: Option<Move>) -> Vec<Move> {
-    if let Some(tt_move) = tt_move {
-        if let Some(index) = moves.iter().position(|&candidate| candidate == tt_move) {
-            moves[..=index].rotate_right(1);
-        }
-    }
-    moves
-}
-
 /// The per-move time budget in milliseconds, or None for a depth-only search.
 fn compute_budget_ms(side: Color, limits: &SearchLimits) -> Option<u64> {
     if let Some(move_time) = limits.move_time_ms {
@@ -827,6 +795,7 @@ fn compute_budget_ms(side: Color, limits: &SearchLimits) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::movegen::generate_legal;
     use crate::tt::{ExclusiveTranspositionTable, LocklessTranspositionTable};
 
     fn searcher_for(fen: &str) -> (Board, ExclusiveTranspositionTable) {

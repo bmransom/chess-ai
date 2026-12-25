@@ -186,3 +186,13 @@ moves in won games. Found while researching endgame play.
 |---|---|---|---|
 | Game history + repetition, dead draws, startup warm-up (@branransom) | Done | [draw-detection](specs/draw-detection/design.md) | Search pruning |
 | Measure + docs: +81 Elo [+45, +120] (@branransom) | Done | [draw-detection](specs/draw-detection/design.md) | Game history + repetition, dead draws, startup warm-up |
+
+### Epic 9 — Search speed
+
+Raise the node rate without changing the search tree: decide legality and checks
+without playing moves, update the accumulator only when a position is evaluated, and
+order moves on demand.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Legality, checks, lazy accumulator, move picker: 2.6× node rate with the net, +218 Elo [+164, +283] at 200 ms (@branransom) | Done | [search-speed](specs/search-speed/design.md) | Draw detection |

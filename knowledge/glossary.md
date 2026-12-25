@@ -72,6 +72,9 @@ field, and record must fit. The chess logic lives in the Rust core
 | Zugzwang guard | Disabling null-move pruning when the side to move has only king and pawns | `has_non_pawn_material` | |
 | Threefold repetition | The same position occurring three times, a draw; one repeat inside the search counts | `is_draw`, `game_history` | |
 | Insufficient material | Neither side can give checkmate by any sequence of moves, a draw | `has_insufficient_material` | |
+| Pinned piece | A piece that shields its own king from a slider and may move only along that line | `KingSafety` | |
+| Discovered check | A check given by a slider when another piece leaves its line | `CheckDetector` | |
+| Move picker | Yields a node's moves best first, on demand | `MovePicker` | |
 | Triangular PV-table | Ply-indexed array that collects the principal variation | `pv_table` | |
 | Mate score | A score near ±`MATE`, offset by distance to the root; reported as `mate_in_moves` | `is_mate_score` | |
 | Centipawn | Evaluation unit, one hundredth of a pawn | `score_centipawns` (UCI `cp`) | |
@@ -104,10 +107,11 @@ Bitboard, magic bitboard, make/unmake, piece-square table, tapered evaluation,
 game phase, PeSTO, king safety, mobility, the doubled/isolated/passed pawn terms,
 negamax, iterative deepening, the triangular PV-table, principal-variation search,
 null-move pruning, late-move reductions, the zugzwang guard,
-threefold repetition, insufficient material, mate
+threefold repetition, insufficient material, the pinned piece, discovered check, mate
 scores, the centipawn, and the killer and history heuristics follow
 [Chess Programming Wiki](https://www.chessprogramming.org/) conventions; Score
-follows Stockfish `make_score` / `Score`; perft, MVV-LVA, EPD, Elo, and self-play
+follows Stockfish `make_score` / `Score`; the move picker follows Stockfish
+`MovePicker`; perft, MVV-LVA, EPD, Elo, and self-play
 already did. The time-control tokens are UCI;
 `SearchLimits` follows Stockfish's `LimitsType`. `brandobot_core` is this repo's
 PyO3 module name. SPRT follows Wald 1945 and Fishtest; the pentanomial GSPRT

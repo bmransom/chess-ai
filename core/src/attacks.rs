@@ -8,7 +8,9 @@
 use std::sync::OnceLock;
 
 use crate::board::Board;
-use crate::types::{file_of, make_square, rank_of, square_bb, Bitboard, Color, PieceType, Square};
+use crate::types::{
+    file_of, make_square, pop_lsb, rank_of, square_bb, Bitboard, Color, PieceType, Square,
+};
 use crate::zobrist::SplitMix64;
 
 const ROOK_DELTAS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
@@ -35,6 +37,10 @@ struct Attacks {
     pawn: [[Bitboard; 64]; 2],
     rook: [SliderMagic; 64],
     bishop: [SliderMagic; 64],
+    /// The squares strictly between two aligned squares; empty when not aligned.
+    between: [[Bitboard; 64]; 64],
+    /// The whole line through two aligned squares; empty when not aligned.
+    line: [[Bitboard; 64]; 64],
 }
 
 static ATTACKS: OnceLock<Attacks> = OnceLock::new();
@@ -58,7 +64,10 @@ fn tables() -> &'static Attacks {
                 &mut rng,
             )
         });
+        let (between, line) = alignment_tables();
         Attacks {
+            between,
+            line,
             knight: leaper_table(&KNIGHT_DELTAS),
             king: leaper_table(&KING_DELTAS),
             pawn: [pawn_table(Color::White), pawn_table(Color::Black)],
@@ -93,6 +102,33 @@ const KING_DELTAS: [(i8, i8); 8] = [
     (0, -1),
     (1, -1),
 ];
+
+/// The `between` and `line` tables, built by walking each ray from each square.
+fn alignment_tables() -> ([[Bitboard; 64]; 64], [[Bitboard; 64]; 64]) {
+    let mut between = [[0; 64]; 64];
+    let mut line = [[0; 64]; 64];
+    for from in 0u8..64 {
+        for (file_step, rank_step) in ROOK_DELTAS.into_iter().chain(BISHOP_DELTAS) {
+            let both_ways = [(file_step, rank_step), (-file_step, -rank_step)];
+            let whole_line = square_bb(from) | slider_attacks_on_the_fly(from, 0, &both_ways);
+            let mut passed = 0;
+            let mut ray = slider_attacks_on_the_fly(from, 0, &both_ways[..1]);
+            let ascending = rank_step > 0 || (rank_step == 0 && file_step > 0);
+            while ray != 0 {
+                let to = if ascending {
+                    ray.trailing_zeros()
+                } else {
+                    63 - ray.leading_zeros()
+                } as usize;
+                between[from as usize][to] = passed;
+                line[from as usize][to] = whole_line;
+                passed |= 1 << to;
+                ray ^= 1 << to;
+            }
+        }
+    }
+    (between, line)
+}
 
 fn leaper_table(deltas: &[(i8, i8)]) -> [Bitboard; 64] {
     std::array::from_fn(|square| {
@@ -240,8 +276,60 @@ pub fn queen_attacks(square: Square, occupancy: Bitboard) -> Bitboard {
     bishop_attacks(square, occupancy) | rook_attacks(square, occupancy)
 }
 
+/// The squares strictly between two aligned squares; empty when not aligned.
+#[inline]
+pub fn between(a: Square, b: Square) -> Bitboard {
+    tables().between[a as usize][b as usize]
+}
+
+/// The whole line through two aligned squares; empty when not aligned.
+#[inline]
+pub fn line(a: Square, b: Square) -> Bitboard {
+    tables().line[a as usize][b as usize]
+}
+
+/// The pieces of either color that alone stand between `king` and a slider of color
+/// `by`. A blocker of the king's color is pinned; one of the slider's color gives a
+/// discovered check when it leaves the line.
+pub fn slider_blockers(board: &Board, king: Square, by: Color) -> Bitboard {
+    let queens = board.pieces(by, PieceType::Queen);
+    let diagonal = board.pieces(by, PieceType::Bishop) | queens;
+    let orthogonal = board.pieces(by, PieceType::Rook) | queens;
+    let mut snipers = (bishop_attacks(king, 0) & diagonal) | (rook_attacks(king, 0) & orthogonal);
+    let mut blockers = 0;
+    while snipers != 0 {
+        let standing = between(king, pop_lsb(&mut snipers)) & board.occupied();
+        if standing.count_ones() == 1 {
+            blockers |= standing;
+        }
+    }
+    blockers
+}
+
+/// The pieces of color `by` that attack `square`.
+pub fn attackers_of(board: &Board, square: Square, by: Color) -> Bitboard {
+    let occupancy = board.occupied();
+    let queens = board.pieces(by, PieceType::Queen);
+    (pawn_attacks(by.opponent(), square) & board.pieces(by, PieceType::Pawn))
+        | (knight_attacks(square) & board.pieces(by, PieceType::Knight))
+        | (king_attacks(square) & board.pieces(by, PieceType::King))
+        | (bishop_attacks(square, occupancy) & (board.pieces(by, PieceType::Bishop) | queens))
+        | (rook_attacks(square, occupancy) & (board.pieces(by, PieceType::Rook) | queens))
+}
+
 /// Is `square` attacked by any piece of color `by`?
 pub fn is_square_attacked(board: &Board, square: Square, by: Color) -> bool {
+    is_square_attacked_through(board, square, by, board.occupied())
+}
+
+/// `is_square_attacked` with sliders blocked by `occupancy` instead of the board's —
+/// a king move is tested with the king lifted off, so it cannot hide behind itself.
+pub fn is_square_attacked_through(
+    board: &Board,
+    square: Square,
+    by: Color,
+    occupancy: Bitboard,
+) -> bool {
     // A `by` pawn attacks `square` from where the opposite-colored pawn on
     // `square` would attack — hence `by.opponent()` here.
     if pawn_attacks(by.opponent(), square) & board.pieces(by, PieceType::Pawn) != 0 {
@@ -253,7 +341,6 @@ pub fn is_square_attacked(board: &Board, square: Square, by: Color) -> bool {
     if king_attacks(square) & board.pieces(by, PieceType::King) != 0 {
         return true;
     }
-    let occupancy = board.occupied();
     let diagonal = board.pieces(by, PieceType::Bishop) | board.pieces(by, PieceType::Queen);
     if bishop_attacks(square, occupancy) & diagonal != 0 {
         return true;
@@ -287,6 +374,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn alignment_tables_cover_lines_and_gaps() {
+        // a1 = 0, d1 = 3, a8 = 56, d4 = 27, h8 = 63, b3 = 17.
+        assert_eq!(between(0, 3), square_bb(1) | square_bb(2));
+        assert_eq!(between(63, 27), between(27, 63));
+        assert_eq!(between(0, 63).count_ones(), 6);
+        assert_eq!(line(0, 27), line(63, 27));
+        assert_eq!(line(3, 0).count_ones(), 8);
+        assert_eq!(
+            (between(0, 17), line(0, 17)),
+            (0, 0),
+            "a1 and b3 do not align"
+        );
+        assert_eq!(between(0, 1), 0, "neighbors have nothing between them");
     }
 
     #[test]

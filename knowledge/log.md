@@ -10,6 +10,7 @@ Add a `## YYYY-MM-DD` heading (newest first) with `- **Creation**` / `- **Update
 - **Update** — `glossary`: added the search-pruning terms (principal-variation search,
   null-move pruning, late-move reductions, zugzwang guard) with provenance.
 - **Update** — `glossary`: added threefold repetition and insufficient material.
+- **Update** — `glossary`: added pinned piece, discovered check, and move picker.
 
 ## 2026-06-20
 

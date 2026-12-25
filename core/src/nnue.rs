@@ -11,10 +11,10 @@
 //! perspective net, the squared clipped-ReLU, and these constants follow the
 //! `bullet` trainer's conventions; see `knowledge/glossary.md`.
 //!
-//! The accumulator supports incremental update — `add_piece` / `remove_piece`
-//! adjust both perspectives by a single weight column, so make/unmake need no full
-//! recompute. The search maintains it across make/unmake via `apply_move`;
-//! `evaluate` reads the maintained accumulator, falling back to a full refresh
+//! The accumulator updates incrementally: a move changes a few weight columns, so
+//! make/unmake need no full recompute. The search keeps an `AccumulatorStack` across
+//! make/unmake, which applies a move only when its position is evaluated; `evaluate`
+//! reads the maintained accumulator, falling back to a full refresh
 //! where none is initialized (the decision-tree scout and the flag-off engine).
 
 use crate::board::Board;
@@ -66,8 +66,122 @@ pub struct Network {
 /// weight column, so make/unmake need no full recompute.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Accumulator {
-    white: [i32; HIDDEN],
-    black: [i32; HIDDEN],
+    white: [i16; HIDDEN],
+    black: [i16; HIDDEN],
+}
+
+/// A piece on a square — what one input feature stands for.
+type PlacedPiece = (Color, PieceType, Square);
+
+/// The feature changes one move makes.
+#[derive(Clone, Copy)]
+struct FeatureDelta {
+    moved_from: PlacedPiece,
+    /// Differs from `moved_from` in piece type when a pawn promotes.
+    moved_to: PlacedPiece,
+    captured: Option<PlacedPiece>,
+    castled_rook: Option<(PlacedPiece, PlacedPiece)>,
+}
+
+impl FeatureDelta {
+    /// Mirrors `Board::make_move`'s piece changes. `board` is the position *before*
+    /// `mv`.
+    fn of(board: &Board, mv: Move) -> FeatureDelta {
+        let us = board.side_to_move();
+        let them = us.opponent();
+        let (from, to) = (mv.from(), mv.to());
+        let moving = board.piece_at(from).expect("from holds a piece").piece_type;
+        let captured = if mv.is_en_passant() {
+            let square = if us == Color::White { to - 8 } else { to + 8 };
+            Some((them, PieceType::Pawn, square))
+        } else if mv.is_capture() {
+            let victim = board.piece_at(to).expect("capture has a target");
+            Some((victim.color, victim.piece_type, to))
+        } else {
+            None
+        };
+        let rook = |from, to| ((us, PieceType::Rook, from), (us, PieceType::Rook, to));
+        let castled_rook = match (us, mv.is_king_castle(), mv.is_queen_castle()) {
+            (Color::White, true, _) => Some(rook(7, 5)),
+            (Color::Black, true, _) => Some(rook(63, 61)),
+            (Color::White, _, true) => Some(rook(0, 3)),
+            (Color::Black, _, true) => Some(rook(56, 59)),
+            _ => None,
+        };
+        FeatureDelta {
+            moved_from: (us, moving, from),
+            moved_to: (us, mv.promotion().unwrap_or(moving), to),
+            captured,
+            castled_rook,
+        }
+    }
+}
+
+/// The accumulators along the current search line. A move records only its feature
+/// changes; its accumulator is computed when a position is evaluated, so a line that
+/// is cut off first never pays for one.
+pub(crate) struct AccumulatorStack {
+    entries: Vec<StackEntry>,
+    top: usize,
+}
+
+struct StackEntry {
+    accumulator: Accumulator,
+    /// The move into this entry from the one below; `None` once it is applied.
+    pending: Option<FeatureDelta>,
+}
+
+impl AccumulatorStack {
+    /// A stack whose bottom entry is a full refresh of `board`.
+    pub(crate) fn new(net: &Network, board: &Board) -> AccumulatorStack {
+        AccumulatorStack {
+            entries: vec![StackEntry {
+                accumulator: net.fresh_accumulator(board),
+                pending: None,
+            }],
+            top: 0,
+        }
+    }
+
+    /// Enter the position after `mv`. `board` is the position *before* it.
+    pub(crate) fn push(&mut self, board: &Board, mv: Move) {
+        let pending = Some(FeatureDelta::of(board, mv));
+        self.top += 1;
+        if self.top == self.entries.len() {
+            let accumulator = self.entries[self.top - 1].accumulator.clone();
+            self.entries.push(StackEntry {
+                accumulator,
+                pending,
+            });
+        } else {
+            self.entries[self.top].pending = pending;
+        }
+    }
+
+    /// Return to the position before the last `push`.
+    pub(crate) fn pop(&mut self) {
+        self.top -= 1;
+    }
+
+    /// The current position's accumulator, applying any moves still pending.
+    pub(crate) fn current(&mut self, net: &Network) -> &Accumulator {
+        let computed = (0..=self.top)
+            .rev()
+            .find(|&index| self.entries[index].pending.is_none())
+            .expect("the bottom entry is never pending");
+        for index in computed + 1..=self.top {
+            let (below, above) = self.entries.split_at_mut(index);
+            let entry = &mut above[0];
+            if let Some(delta) = entry.pending.take() {
+                net.advance(
+                    &below[index - 1].accumulator,
+                    &delta,
+                    &mut entry.accumulator,
+                );
+            }
+        }
+        &self.entries[self.top].accumulator
+    }
 }
 
 /// The 768 feature index for a piece, from `perspective`'s orientation. The
@@ -89,11 +203,23 @@ fn feature_index(
     color_block * (NUM_PIECE_TYPES * 64) + piece_type.index() * 64 + square
 }
 
-/// Squared clipped-ReLU: clamp to `[0, QA]`, then square.
-#[inline]
-fn screlu(value: i32) -> i32 {
-    let clamped = value.clamp(0, QA);
-    clamped * clamped
+/// Units `activated_dot` sums side by side; the compiler maps them to vector registers.
+const LANES: usize = 16;
+/// The largest output-weight magnitude for which a lane of `activated_dot` cannot
+/// overflow: `HIDDEN / LANES` terms of at most `QA² · weight`.
+const MAX_OUTPUT_WEIGHT: i32 = i32::MAX / (QA * QA * (HIDDEN / LANES) as i32);
+
+/// One perspective's share of the output: each unit through the squared clipped-ReLU
+/// (clamp to `[0, QA]`, then square), times its weight, summed.
+fn activated_dot(units: &[i16; HIDDEN], weights: &[i16]) -> i64 {
+    let mut lanes = [0i32; LANES];
+    for (units, weights) in units.chunks_exact(LANES).zip(weights.chunks_exact(LANES)) {
+        for lane in 0..LANES {
+            let clamped = units[lane].clamp(0, QA as i16) as i32;
+            lanes[lane] += clamped * weights[lane] as i32 * clamped;
+        }
+    }
+    lanes.iter().map(|&lane| lane as i64).sum()
 }
 
 impl Network {
@@ -145,12 +271,15 @@ impl Network {
             bytes[cursor + 3],
         ]);
 
-        Ok(Network {
+        let network = Network {
             feature_weights,
             feature_bias,
             output_weights,
             output_bias,
-        })
+        };
+        network.check_accumulator_range()?;
+        network.check_output_weights()?;
+        Ok(network)
     }
 
     /// Serialize to the little-endian byte image `from_bytes` reads. Test-only
@@ -175,13 +304,12 @@ impl Network {
     }
 
     /// A fresh accumulator built from every piece — the full refresh. The
-    /// incremental path (`add_piece` / `remove_piece`) must agree with this for
+    /// incremental path (`advance`) must agree with this for
     /// any reachable position; the equivalence is the fast path's correctness gate.
     pub(crate) fn fresh_accumulator(&self, board: &Board) -> Accumulator {
-        let mut bias = [0i32; HIDDEN];
-        for (unit, value) in bias.iter_mut().zip(&self.feature_bias) {
-            *unit = *value as i32;
-        }
+        let bias: [i16; HIDDEN] = self.feature_bias[..]
+            .try_into()
+            .expect("one bias per accumulator unit");
         let mut accumulator = Accumulator {
             white: bias,
             black: bias,
@@ -204,7 +332,8 @@ impl Network {
     }
 
     /// Remove a piece's feature column from both perspectives — the exact inverse
-    /// of `add_piece`, so unmake restores the accumulator bit-for-bit.
+    /// of `add_piece`.
+    #[cfg(test)]
     fn remove_piece(&self, acc: &mut Accumulator, color: Color, piece: PieceType, square: Square) {
         self.update_piece(acc, color, piece, square, -1);
     }
@@ -215,66 +344,97 @@ impl Network {
         color: Color,
         piece: PieceType,
         square: Square,
-        sign: i32,
+        sign: i16,
     ) {
-        let white = feature_index(Color::White, color, piece, square) * HIDDEN;
-        for (unit, weight) in acc
-            .white
-            .iter_mut()
-            .zip(&self.feature_weights[white..white + HIDDEN])
-        {
-            *unit += sign * *weight as i32;
-        }
-        let black = feature_index(Color::Black, color, piece, square) * HIDDEN;
-        for (unit, weight) in acc
-            .black
-            .iter_mut()
-            .zip(&self.feature_weights[black..black + HIDDEN])
-        {
-            *unit += sign * *weight as i32;
+        for (perspective, units) in [
+            (Color::White, &mut acc.white),
+            (Color::Black, &mut acc.black),
+        ] {
+            let column = self.column(perspective, (color, piece, square));
+            for (unit, weight) in units.iter_mut().zip(column) {
+                *unit = unit.wrapping_add(sign.wrapping_mul(*weight));
+            }
         }
     }
 
-    /// Update both accumulators for `mv`, mirroring `Board::make_move`'s piece
-    /// changes — capture, en passant, promotion, and castling each shift the same
-    /// pieces the board does, so the result equals a full refresh of the position
-    /// after the move. `board` is the position *before* `mv`. The search calls
-    /// this around its make/unmake to maintain the accumulator incrementally.
-    pub(crate) fn apply_move(&self, acc: &mut Accumulator, board: &Board, mv: Move) {
-        let us = board.side_to_move();
-        let them = us.opponent();
-        let from = mv.from();
-        let to = mv.to();
-        let moving = board.piece_at(from).expect("from holds a piece").piece_type;
+    /// One feature's weights: what the piece adds to `perspective`'s accumulator.
+    #[inline]
+    fn column(&self, perspective: Color, (color, piece, square): PlacedPiece) -> &[i16; HIDDEN] {
+        let start = feature_index(perspective, color, piece, square) * HIDDEN;
+        self.feature_weights[start..start + HIDDEN]
+            .try_into()
+            .expect("a column is HIDDEN wide")
+    }
 
-        if mv.is_en_passant() {
-            let captured = if us == Color::White { to - 8 } else { to + 8 };
-            self.remove_piece(acc, them, PieceType::Pawn, captured);
-        } else if mv.is_capture() {
-            let victim = board.piece_at(to).expect("capture has a target");
-            self.remove_piece(acc, victim.color, victim.piece_type, to);
-        }
-
-        match mv.promotion() {
-            Some(promotion) => {
-                self.remove_piece(acc, us, PieceType::Pawn, from);
-                self.add_piece(acc, us, promotion, to);
+    /// Write into `next` the accumulator after `delta`, reading the one before it from
+    /// `previous`. Equals a full refresh of the position after the move.
+    fn advance(&self, previous: &Accumulator, delta: &FeatureDelta, next: &mut Accumulator) {
+        for (perspective, from, to) in [
+            (Color::White, &previous.white, &mut next.white),
+            (Color::Black, &previous.black, &mut next.black),
+        ] {
+            // Every move lifts one piece and sets one down; do both while copying.
+            let removed = self.column(perspective, delta.moved_from);
+            let added = self.column(perspective, delta.moved_to);
+            for unit in 0..HIDDEN {
+                to[unit] = from[unit]
+                    .wrapping_sub(removed[unit])
+                    .wrapping_add(added[unit]);
             }
-            None => {
-                self.remove_piece(acc, us, moving, from);
-                self.add_piece(acc, us, moving, to);
+            if let Some(captured) = delta.captured {
+                let column = self.column(perspective, captured);
+                for (unit, weight) in to.iter_mut().zip(column) {
+                    *unit = unit.wrapping_sub(*weight);
+                }
+            }
+            if let Some((rook_from, rook_to)) = delta.castled_rook {
+                let removed = self.column(perspective, rook_from);
+                let added = self.column(perspective, rook_to);
+                for unit in 0..HIDDEN {
+                    to[unit] = to[unit]
+                        .wrapping_sub(removed[unit])
+                        .wrapping_add(added[unit]);
+                }
             }
         }
+    }
 
-        if mv.is_king_castle() {
-            let (rook_from, rook_to) = if us == Color::White { (7, 5) } else { (63, 61) };
-            self.remove_piece(acc, us, PieceType::Rook, rook_from);
-            self.add_piece(acc, us, PieceType::Rook, rook_to);
-        } else if mv.is_queen_castle() {
-            let (rook_from, rook_to) = if us == Color::White { (0, 3) } else { (56, 59) };
-            self.remove_piece(acc, us, PieceType::Rook, rook_from);
-            self.add_piece(acc, us, PieceType::Rook, rook_to);
+    /// Reject a network whose output weights could overflow `activated_dot`.
+    fn check_output_weights(&self) -> Result<(), String> {
+        match self
+            .output_weights
+            .iter()
+            .find(|weight| (**weight as i32).abs() > MAX_OUTPUT_WEIGHT)
+        {
+            Some(weight) => Err(format!(
+                "network output weight {weight} exceeds ±{MAX_OUTPUT_WEIGHT}"
+            )),
+            None => Ok(()),
         }
+    }
+
+    /// Reject a network whose accumulator could overflow `i16`: for each unit, the
+    /// bias plus the 32 largest (or smallest) weights bounds any legal position.
+    fn check_accumulator_range(&self) -> Result<(), String> {
+        const MAX_PIECES: usize = 32;
+        for unit in 0..HIDDEN {
+            let mut weights: Vec<i32> = (0..INPUT)
+                .map(|feature| self.feature_weights[feature * HIDDEN + unit] as i32)
+                .collect();
+            weights.sort_unstable();
+            let bias = self.feature_bias[unit] as i32;
+            let low: i32 = weights[..MAX_PIECES].iter().map(|w| w.min(&0)).sum();
+            let high: i32 = weights[INPUT - MAX_PIECES..]
+                .iter()
+                .map(|w| w.max(&0))
+                .sum();
+            if bias + low < i16::MIN as i32 || bias + high > i16::MAX as i32 {
+                return Err(format!(
+                    "network accumulator unit {unit} could overflow i16"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The white-positive evaluation from a built accumulator. The network output
@@ -286,13 +446,7 @@ impl Network {
             Color::Black => (&acc.black, &acc.white),
         };
         let (stm_weights, nstm_weights) = self.output_weights.split_at(HIDDEN);
-        let mut sum: i64 = 0;
-        for (unit, weight) in stm.iter().zip(stm_weights) {
-            sum += screlu(*unit) as i64 * *weight as i64;
-        }
-        for (unit, weight) in nstm.iter().zip(nstm_weights) {
-            sum += screlu(*unit) as i64 * *weight as i64;
-        }
+        let sum = activated_dot(stm, stm_weights) + activated_dot(nstm, nstm_weights);
 
         // The squared activation carries an extra QA factor; divide it out, add
         // the bias at the QA*QB scale, then dequantize to centipawns.
@@ -385,7 +539,6 @@ mod tests {
 
     #[test]
     fn add_then_remove_restores_the_accumulator() {
-        // Unmake must restore the accumulator exactly: remove inverts add.
         let net = deterministic();
         let original = net.fresh_accumulator(&Board::startpos());
 
@@ -406,8 +559,7 @@ mod tests {
         assert_eq!(accumulator, original);
     }
 
-    /// Apply `uci` to a fresh accumulator via the incremental `apply_move`, then
-    /// assert it equals a full refresh of the resulting position.
+    /// Play `uci` through an accumulator stack, then assert it equals a full refresh of the resulting position.
     fn assert_incremental(net: &Network, fen: &str, uci: &str) {
         let mut board = Board::from_fen(fen).unwrap();
         let mv = generate_legal(&mut board)
@@ -416,19 +568,19 @@ mod tests {
             .find(|candidate| candidate.to_uci() == uci)
             .unwrap_or_else(|| panic!("{uci} is not legal in {fen}"));
 
-        let mut accumulator = net.fresh_accumulator(&board);
-        net.apply_move(&mut accumulator, &board, mv);
+        let mut stack = AccumulatorStack::new(net, &board);
+        stack.push(&board, mv);
         board.make_move(mv);
 
         assert_eq!(
-            accumulator,
+            *stack.current(net),
             net.fresh_accumulator(&board),
             "after {uci} from {fen}"
         );
     }
 
     #[test]
-    fn apply_move_matches_a_full_refresh_for_every_move_type() {
+    fn a_pushed_move_matches_a_full_refresh_for_every_move_type() {
         let net = deterministic();
         // quiet, capture, en passant, both castles, promotion, promotion-capture.
         assert_incremental(
@@ -461,12 +613,14 @@ mod tests {
     }
 
     #[test]
-    fn apply_move_stays_consistent_through_a_game() {
-        // A Ruy Lopez line — quiet moves, two captures, and both sides castling —
-        // applied incrementally must match a full refresh at every ply.
+    fn the_stack_stays_consistent_through_a_game() {
+        // A Ruy Lopez line — quiet moves, two captures, and both sides castling. Read
+        // at every third ply only, so most moves are still pending when it is; then
+        // unwound, so each earlier position must come back exactly.
         let net = deterministic();
         let mut board = Board::startpos();
-        let mut accumulator = net.fresh_accumulator(&board);
+        let mut stack = AccumulatorStack::new(&net, &board);
+        let mut expected = vec![net.fresh_accumulator(&board)];
         for uci in [
             "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5c6", "d7c6", "e1g1", "f8d6", "d2d4",
             "e5d4", "f3d4", "g8f6", "b1c3", "e8g8",
@@ -476,10 +630,59 @@ mod tests {
                 .copied()
                 .find(|candidate| candidate.to_uci() == uci)
                 .unwrap_or_else(|| panic!("{uci} is not legal"));
-            net.apply_move(&mut accumulator, &board, mv);
+            stack.push(&board, mv);
             board.make_move(mv);
-            assert_eq!(accumulator, net.fresh_accumulator(&board), "after {uci}");
+            expected.push(net.fresh_accumulator(&board));
+            if expected.len() % 3 == 0 {
+                assert_eq!(stack.current(&net), expected.last().unwrap(), "after {uci}");
+            }
         }
+        while expected.len() > 1 {
+            stack.pop();
+            expected.pop();
+            assert_eq!(stack.current(&net), expected.last().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_sibling_move_replaces_the_one_before_it() {
+        let net = deterministic();
+        let board = Board::startpos();
+        let mut stack = AccumulatorStack::new(&net, &board);
+        for mv in generate_legal(&mut board.clone()) {
+            let mut after = board.clone();
+            stack.push(&board, mv);
+            after.make_move(mv);
+            assert_eq!(*stack.current(&net), net.fresh_accumulator(&after));
+            stack.pop();
+        }
+    }
+
+    #[test]
+    fn activated_dot_is_exact_at_its_limits() {
+        // Every unit past the clamp, every weight at the limit: the largest sum there is.
+        let limit = MAX_OUTPUT_WEIGHT as i16;
+        let expected = 255i64 * 255 * MAX_OUTPUT_WEIGHT as i64 * HIDDEN as i64;
+        let units = [i16::MAX; HIDDEN];
+        assert_eq!(activated_dot(&units, &[limit; HIDDEN]), expected);
+        assert_eq!(activated_dot(&units, &[-limit; HIDDEN]), -expected);
+        assert_eq!(activated_dot(&[-5; HIDDEN], &[limit; HIDDEN]), 0);
+    }
+
+    #[test]
+    fn from_bytes_rejects_an_output_weight_that_could_overflow() {
+        let mut net = deterministic();
+        net.output_weights[0] = MAX_OUTPUT_WEIGHT as i16 + 1;
+        assert!(Network::from_bytes(&net.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn from_bytes_rejects_an_accumulator_that_could_overflow() {
+        let mut net = deterministic();
+        for feature in 0..32 {
+            net.feature_weights[feature * HIDDEN] = 1_100; // 32 of them pass 32,767
+        }
+        assert!(Network::from_bytes(&net.to_bytes()).is_err());
     }
 
     #[test]
