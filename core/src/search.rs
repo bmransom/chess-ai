@@ -36,6 +36,14 @@ const MAX_BUDGET_PERCENT: u64 = 40;
 const MAX_SEARCH_PLY: usize = 128;
 /// Clamp history scores to keep them bounded and ordering stable.
 const HISTORY_MAX: i32 = 1 << 24;
+/// The deepest node futility pruning applies to, in either direction.
+const FUTILITY_MAX_DEPTH: i32 = 6;
+/// How far above beta, per ply left, the static evaluation must be to prune a node.
+const REVERSE_FUTILITY_MARGIN: i32 = 80;
+/// How far below alpha the static evaluation must be to skip quiet moves: a base, plus
+/// this much per ply left.
+const FUTILITY_BASE: i32 = 100;
+const FUTILITY_MARGIN: i32 = 100;
 /// Per-helper depth-skip schedule (Stockfish `SkipSize`/`SkipPhase`, `search.cpp`):
 /// helper `i` skips root depth `d` when `((d + SKIP_PHASE[j]) / SKIP_SIZE[j])` is odd,
 /// `j = (i − 1) mod 20`, fanning the workers across plies (Wave 6 search diversity).
@@ -141,6 +149,12 @@ pub struct Searcher<'a, Tt: TranspositionTable> {
     /// Whether quiescence skips moves that lose material by static exchange
     /// evaluation. On by default; `BRANDO_SEE=0` disables it.
     skip_losing_exchanges: bool,
+    /// Whether a shallow node whose static evaluation clears beta by a margin is pruned.
+    /// On by default; `BRANDO_REVERSE_FUTILITY=0` disables it.
+    reverse_futility: bool,
+    /// Whether a shallow node whose static evaluation trails alpha by a margin skips its
+    /// quiet moves. On by default; `BRANDO_FUTILITY=0` disables it.
+    futility: bool,
 }
 
 impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
@@ -196,6 +210,8 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             lmr: toggle_enabled("BRANDO_LMR"),
             pvs: toggle_enabled("BRANDO_PVS"),
             skip_losing_exchanges: toggle_enabled("BRANDO_SEE"),
+            reverse_futility: toggle_enabled("BRANDO_REVERSE_FUTILITY"),
+            futility: toggle_enabled("BRANDO_FUTILITY"),
         }
     }
 
@@ -206,6 +222,8 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         self.lmr = enabled;
         self.pvs = enabled;
         self.skip_losing_exchanges = enabled;
+        self.reverse_futility = enabled;
+        self.futility = enabled;
         self
     }
 
@@ -243,6 +261,16 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
                 None => net.evaluate(board),
             },
             None => eval::evaluate(board),
+        }
+    }
+
+    /// `evaluate` from the side to move's view: positive when it is better.
+    fn evaluate_for_mover(&mut self, board: &Board) -> i32 {
+        let score = self.evaluate(board);
+        if board.side_to_move() == Color::White {
+            score
+        } else {
+            -score
         }
     }
 
@@ -439,6 +467,32 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         }
         let tt_move = stored_entry.and_then(|entry| entry.best_move);
 
+        // Futility pruning, in either direction, trusts the static evaluation near the
+        // horizon: non-PV nodes only, out of check, with no mate in the window.
+        let shallow = !is_pv
+            && ply > 0
+            && (1..=FUTILITY_MAX_DEPTH).contains(&depth)
+            && !is_in_check
+            && !is_mate_score(alpha)
+            && !is_mate_score(beta);
+        let static_eval = if shallow && (self.reverse_futility || self.futility) {
+            Some(self.evaluate_for_mover(board))
+        } else {
+            None
+        };
+
+        // Reverse futility pruning: so far above beta that no shallow search is likely to
+        // bring the score back down.
+        if self.reverse_futility
+            && static_eval.is_some_and(|eval| eval - REVERSE_FUTILITY_MARGIN * depth >= beta)
+        {
+            return (None, beta);
+        }
+        // Futility pruning: so far below alpha that a quiet move will not reach it.
+        let skip_quiets = self.futility
+            && static_eval
+                .is_some_and(|eval| eval + FUTILITY_BASE + FUTILITY_MARGIN * depth <= alpha);
+
         // Null-move pruning: give the opponent a free move; if our position is still
         // at least `beta` after a reduced-depth search, it is too good to need a full
         // search — prune. Skipped in check (a null move would be illegal), in
@@ -455,12 +509,7 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             // Only when the static eval already meets beta. The standard guard: if we
             // are not already winning, a shallow null search can falsely conclude we
             // are and prune a real line — the tactical blindness this avoids.
-            let perspective = if board.side_to_move() == Color::White {
-                1
-            } else {
-                -1
-            };
-            let static_eval = self.evaluate(board) * perspective;
+            let static_eval = static_eval.unwrap_or_else(|| self.evaluate_for_mover(board));
             if static_eval >= beta {
                 let reduction = 2 + depth / 6;
                 let undo = board.make_null_move();
@@ -481,12 +530,7 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
 
         let mut best_score = -MATE;
         let moves = if depth <= 0 {
-            let perspective = if board.side_to_move() == Color::White {
-                1
-            } else {
-                -1
-            };
-            let stand_pat = self.evaluate(board) * perspective;
+            let stand_pat = self.evaluate_for_mover(board);
             if !is_in_check {
                 if stand_pat >= beta {
                     return (None, beta);
@@ -521,6 +565,18 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
                 accumulators.push(board, mv);
             }
             let undo = board.make_move(mv);
+            if skip_quiets
+                && move_index > 0
+                && !mv.is_capture()
+                && mv.promotion().is_none()
+                && !in_check(board)
+            {
+                board.unmake_move(mv, undo);
+                if let Some(accumulators) = &mut self.accumulators {
+                    accumulators.pop();
+                }
+                continue;
+            }
             // Late-move reductions: a late, quiet move is unlikely to be best, so
             // search its scout shallower. Never the first move, the root, a capture,
             // promotion, check, or the TT move — and only with PVS underneath, whose
@@ -1223,16 +1279,16 @@ mod tests {
 
     #[test]
     fn threads_one_search_is_bit_identical() {
-        // Recorded when quiescence began skipping losing exchanges. Any change to the
+        // Recorded when futility pruning, in both directions, became the default. Any change to the
         // search tree shows up here and must be re-recorded.
         assert_baseline(
             true,
             &[
                 ("g1f3", 20_002), // PVS re-searches count nodes past the stop
-                ("b1c3", 20_000),
+                ("e1g1", 20_001),
                 ("f8f7", 20_000),
                 ("h7h8", 438),
-                ("a1c1", 20_000),
+                ("a1c1", 20_001),
                 ("f6a6", 135),
             ],
         );
@@ -1501,5 +1557,64 @@ mod tests {
         // In check, the only legal move, Rf1, is searched though it loses the rook.
         let in_check = "4k3/8/8/8/8/5R2/6PP/4r2K w - - 0 1";
         assert!(nodes(in_check, true) > 1);
+    }
+
+    // --- Futility pruning ---
+
+    /// The score and node count of a null-window search at `alpha`, two plies deep, one ply
+    /// below the root, with `configure` applied to the searcher.
+    fn null_window(
+        fen: &str,
+        alpha: i32,
+        configure: impl Fn(&mut Searcher<ExclusiveTranspositionTable>),
+    ) -> (i32, u64) {
+        let (mut board, table) = searcher_for(fen);
+        let mut searcher = Searcher::new(&table).with_pruning(true);
+        configure(&mut searcher);
+        let (_, score) = searcher.negamax(&mut board, 2, alpha, alpha + 1, 1);
+        (score, searcher.nodes)
+    }
+
+    #[test]
+    fn reverse_futility_prunes_a_node_far_above_beta() {
+        let queen_up = "4k3/pppp4/8/8/8/8/PPPP4/3QK3 w - - 0 1";
+        assert_eq!(null_window(queen_up, 0, |_| {}), (1, 1));
+        let (_, nodes) = null_window(queen_up, 0, |s| s.reverse_futility = false);
+        assert!(nodes > 1);
+        // In check the evaluation cannot be trusted, so the node is searched.
+        let in_check = "4k3/pppp4/8/8/8/8/PPPPr3/3QK3 w - - 0 1";
+        assert!(null_window(in_check, 0, |_| {}).1 > 1);
+    }
+
+    #[test]
+    fn futility_skips_quiet_moves_far_below_alpha() {
+        let queen_down = "3qk3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1";
+        let (score, nodes) = null_window(queen_down, 0, |_| {});
+        let (full_score, full_nodes) = null_window(queen_down, 0, |s| s.futility = false);
+        assert!(score <= 0 && full_score <= 0);
+        assert!(nodes < full_nodes, "{nodes} against {full_nodes}");
+    }
+
+    #[test]
+    fn futility_never_skips_a_quiet_check() {
+        // White is far behind but Ra8 mates. A stored best move, Kf1, goes first, so the
+        // mating move is a later one that futility pruning could skip.
+        let (mut board, table) = searcher_for("6k1/5ppp/8/8/8/1nnn4/1n3PPP/R5K1 w - - 0 1");
+        let first = generate_legal(&mut board)
+            .into_iter()
+            .find(|mv| mv.to_uci() == "g1f1");
+        assert!(first.is_some());
+        table.replace(HashEntry {
+            zobrist: board.zobrist(),
+            best_move: first,
+            depth: 0,
+            value: -900,
+            flag: Flag::UpperBound,
+            age: 0,
+        });
+        let mut searcher = Searcher::new(&table).with_pruning(true);
+        let (best_move, score) = searcher.negamax(&mut board, 1, -100, -99, 1);
+        assert_eq!(best_move.unwrap().to_uci(), "a1a8");
+        assert!(is_mate_score(score));
     }
 }

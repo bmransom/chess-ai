@@ -88,6 +88,30 @@ at 200 ms per move with the net, measured 2026-12-24:
 
 Both estimates run high because the SPRT stopped early.
 
+## Futility pruning
+
+Within six plies of the horizon, a static evaluation far enough outside the window rarely
+comes back inside it. Both forms apply only to non-PV nodes, out of check, with no mate
+score in the window.
+
+| Form | Condition | Effect |
+|---|---|---|
+| Reverse futility | `eval − 80 · depth ≥ beta` | Prune the node: return `beta` |
+| Futility | `eval + 100 + 100 · depth ≤ alpha` | Skip quiet moves after the first; keep captures, promotions, and checks |
+
+`BRANDO_REVERSE_FUTILITY=0` and `BRANDO_FUTILITY=0` disable them. SPRT `[-10, +5]` at
+200 ms per move with the net, measured 2026-12-24:
+
+| Match | Nodes to depth 11 | Elo | Pairs | Verdict |
+|---|---|---|---|---|
+| Reverse futility vs neither | 35.0M → 17.8M | +136 [+91, +185] | 74 | accept-H1 |
+| Both vs reverse futility only | — | +15 [−4, +33] | 479 | accept-H1 |
+
+Futility's interval includes zero: it is at most a small gain.
+
+**Rejected: aspiration windows.** A ±25 window around the last iteration's score left the
+tree the same size (35.0M → 35.3M nodes to depth 11), so no match was run.
+
 ## Null-move pruning
 
 **Where.** After the TT probe and before move generation (~`search.rs:387`), at

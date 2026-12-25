@@ -70,6 +70,8 @@ field, and record must fit. The chess logic lives in the Rust core
 | Null-move pruning | Passing the move to prove a position already exceeds beta, then pruning it | `null_move` | |
 | Late-move reductions | Searching late quiet moves at reduced depth, re-searching any that beat alpha | `lmr`, `lmr_reduction` | |
 | Static exchange evaluation (SEE) | The material a move wins or loses once both sides make every worthwhile recapture on its target square | `static_exchange` | |
+| Futility pruning | Skipping quiet moves near the horizon when the static evaluation is too far below alpha for one to reach it | `futility` | |
+| Reverse futility pruning | Pruning a node near the horizon whose static evaluation is far above beta | `reverse_futility` | |
 | Zugzwang guard | Disabling null-move pruning when the side to move has only king and pawns | `has_non_pawn_material` | |
 | Threefold repetition | The same position occurring three times, a draw; one repeat inside the search counts | `is_draw`, `game_history` | |
 | Insufficient material | Neither side can give checkmate by any sequence of moves, a draw | `has_insufficient_material` | |
@@ -107,7 +109,8 @@ field, and record must fit. The chess logic lives in the Rust core
 Bitboard, magic bitboard, make/unmake, piece-square table, tapered evaluation,
 game phase, PeSTO, king safety, mobility, the doubled/isolated/passed pawn terms,
 negamax, iterative deepening, the triangular PV-table, principal-variation search,
-null-move pruning, late-move reductions, static exchange evaluation, the zugzwang guard,
+null-move pruning, late-move reductions, static exchange evaluation, futility and reverse futility
+pruning, the zugzwang guard,
 threefold repetition, insufficient material, the pinned piece, discovered check, mate
 scores, the centipawn, and the killer and history heuristics follow
 [Chess Programming Wiki](https://www.chessprogramming.org/) conventions; Score

@@ -176,6 +176,7 @@ time-control SPRT and kept only if it gains Elo.
 | Principal-variation search + late-move reductions (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Null-move pruning |
 | Measure + docs + re-baseline: +185 Elo [+132, +248] with the net, +87 [+49, +127] on PeSTO (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Principal-variation search + late-move reductions |
 | Skip losing exchanges in quiescence (static exchange evaluation): +81 Elo [+43, +121] at 200 ms (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Measure + docs + re-baseline |
+| Futility + reverse futility pruning: +136 Elo [+91, +185] and +15 [−4, +33] at 200 ms (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Skip losing exchanges in quiescence |
 
 ### Epic 8 — Draw detection
 

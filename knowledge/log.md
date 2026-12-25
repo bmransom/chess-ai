@@ -12,6 +12,7 @@ Add a `## YYYY-MM-DD` heading (newest first) with `- **Creation**` / `- **Update
 - **Update** — `glossary`: added threefold repetition and insufficient material.
 - **Update** — `glossary`: added pinned piece, discovered check, and move picker.
 - **Update** — `glossary`: added static exchange evaluation.
+- **Update** — `glossary`: added futility and reverse futility pruning.
 
 ## 2026-06-20
 
