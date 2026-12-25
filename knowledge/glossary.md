@@ -70,6 +70,8 @@ field, and record must fit. The chess logic lives in the Rust core
 | Null-move pruning | Passing the move to prove a position already exceeds beta, then pruning it | `null_move` | |
 | Late-move reductions | Searching late quiet moves at reduced depth, re-searching any that beat alpha | `lmr`, `lmr_reduction` | |
 | Zugzwang guard | Disabling null-move pruning when the side to move has only king and pawns | `has_non_pawn_material` | |
+| Threefold repetition | The same position occurring three times, a draw; one repeat inside the search counts | `is_draw`, `game_history` | |
+| Insufficient material | Neither side can give checkmate by any sequence of moves, a draw | `has_insufficient_material` | |
 | Triangular PV-table | Ply-indexed array that collects the principal variation | `pv_table` | |
 | Mate score | A score near ±`MATE`, offset by distance to the root; reported as `mate_in_moves` | `is_mate_score` | |
 | Centipawn | Evaluation unit, one hundredth of a pawn | `score_centipawns` (UCI `cp`) | |
@@ -101,7 +103,8 @@ field, and record must fit. The chess logic lives in the Rust core
 Bitboard, magic bitboard, make/unmake, piece-square table, tapered evaluation,
 game phase, PeSTO, king safety, mobility, the doubled/isolated/passed pawn terms,
 negamax, iterative deepening, the triangular PV-table, principal-variation search,
-null-move pruning, late-move reductions, the zugzwang guard, mate
+null-move pruning, late-move reductions, the zugzwang guard,
+threefold repetition, insufficient material, mate
 scores, the centipawn, and the killer and history heuristics follow
 [Chess Programming Wiki](https://www.chessprogramming.org/) conventions; Score
 follows Stockfish `make_score` / `Score`; perft, MVV-LVA, EPD, Elo, and self-play

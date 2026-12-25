@@ -236,6 +236,26 @@ impl Board {
             .any(|piece_type| self.pieces(color, piece_type) != 0)
     }
 
+    /// True when neither side can ever give checkmate: no pawn, rook, or queen, and
+    /// either at most one minor piece or only bishops that share a square color.
+    /// Two knights against a bare king are not included — mate is possible there,
+    /// though it cannot be forced.
+    pub fn has_insufficient_material(&self) -> bool {
+        use PieceType::{Bishop, Knight, Pawn, Queen, Rook};
+        const DARK_SQUARES: Bitboard = 0xAA55_AA55_AA55_AA55;
+        let both = |piece_type| {
+            self.pieces(Color::White, piece_type) | self.pieces(Color::Black, piece_type)
+        };
+        if both(Pawn) | both(Rook) | both(Queen) != 0 {
+            return false;
+        }
+        let (knights, bishops) = (both(Knight), both(Bishop));
+        if (knights | bishops).count_ones() <= 1 {
+            return true;
+        }
+        knights == 0 && (bishops & DARK_SQUARES == 0 || bishops & !DARK_SQUARES == 0)
+    }
+
     #[inline]
     pub fn occupancy(&self, color: Color) -> Bitboard {
         self.color_occupancy[color.index()]
@@ -575,5 +595,19 @@ mod tests {
         let with_knight = Board::from_fen("8/5k2/8/8/8/3K1N2/4P3/8 w - - 0 1").unwrap();
         assert!(with_knight.has_non_pawn_material(Color::White));
         assert!(!with_knight.has_non_pawn_material(Color::Black));
+    }
+
+    #[test]
+    fn insufficient_material_covers_only_dead_draws() {
+        let insufficient = |fen: &str| Board::from_fen(fen).unwrap().has_insufficient_material();
+        // Bare kings, one minor piece, and same-colored bishops cannot mate.
+        assert!(insufficient("8/8/4k3/8/8/4K3/8/8 w - - 0 1"));
+        assert!(insufficient("8/8/4k3/8/8/3NK3/8/8 w - - 0 1"));
+        assert!(insufficient("8/8/4k3/8/8/3BK3/8/8 w - - 0 1"));
+        assert!(insufficient("8/8/4kb2/8/8/4K3/8/B7 w - - 0 1"));
+        // Opposite-colored bishops, two knights, and any pawn can.
+        assert!(!insufficient("8/8/4k1b1/8/8/4K3/8/B7 w - - 0 1"));
+        assert!(!insufficient("8/8/4k3/8/8/2NNK3/8/8 w - - 0 1"));
+        assert!(!insufficient("8/8/4k3/8/8/4K3/4P3/8 w - - 0 1"));
     }
 }

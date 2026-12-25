@@ -93,8 +93,15 @@ pub struct TreeNode {
 
 pub struct Searcher<'a, Tt: TranspositionTable> {
     transposition_table: &'a Tt,
-    /// Zobrist keys along the current line, for threefold-repetition detection.
+    /// Zobrist keys of the game's earlier positions followed by the current search
+    /// line, for repetition detection.
     position_history: Vec<u64>,
+    /// Index of the search root in `position_history`; entries before it are the
+    /// game's earlier positions.
+    root_index: usize,
+    /// Repetition lookback stops here: a null move is not a legal move, so no
+    /// position before one can be repeated after it.
+    repetition_floor: usize,
     /// History-heuristic scores, indexed `[side][from][to]` flattened.
     history: Vec<i32>,
     /// Two killer moves per ply.
@@ -168,6 +175,8 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         Searcher {
             transposition_table,
             position_history: Vec::new(),
+            root_index: 0,
+            repetition_floor: 0,
             history: vec![0; HISTORY_SIZE],
             killers: vec![[None, None]; MAX_SEARCH_PLY],
             nodes: 0,
@@ -198,6 +207,14 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
     /// evaluation. `None` keeps the hand-written evaluation. Chains onto `new`.
     pub fn with_eval_net(mut self, net: Option<&'a Network>) -> Searcher<'a, Tt> {
         self.eval_net = net;
+        self
+    }
+
+    /// Seed repetition detection with the Zobrist keys of the game's positions
+    /// before the search root, oldest first. Chains onto `new`.
+    pub fn with_game_history(mut self, game_history: &[u64]) -> Searcher<'a, Tt> {
+        self.position_history = game_history.to_vec();
+        self.root_index = game_history.len();
         self
     }
 
@@ -403,7 +420,12 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         if !has_legal_move && is_in_check {
             return (None, -(MATE - ply));
         }
-        if depth > 0 && ((!has_legal_move && !is_in_check) || self.is_draw(board, zobrist_key)) {
+        if !has_legal_move {
+            return (None, 0); // stalemate
+        }
+        // The root never returns early on a draw: it must search its moves, because
+        // the caller plays the one it returns.
+        if ply > 0 && (board.has_insufficient_material() || self.is_draw(board, zobrist_key)) {
             return (None, 0);
         }
 
@@ -416,7 +438,10 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
 
         let stored_entry = self.transposition_table.probe(zobrist_key);
         if let Some(stored) = stored_entry {
-            if stored.depth >= depth {
+            // A stored value knows nothing of this game's history. Search the root and
+            // the replies to it afresh, so that a reply that draws by repetition is
+            // seen even when the table already holds a winning score.
+            if ply > 1 && stored.depth >= depth {
                 let value = value_from_tt(stored.value, ply);
                 match stored.flag {
                     Flag::Exact => return (stored.best_move, value),
@@ -455,8 +480,11 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
             if static_eval >= beta {
                 let reduction = 2 + depth / 6;
                 let undo = board.make_null_move();
+                let floor =
+                    std::mem::replace(&mut self.repetition_floor, self.position_history.len());
                 let (_, null_score) =
                     self.negamax(board, depth - 1 - reduction, -beta, -beta + 1, ply + 1);
+                self.repetition_floor = floor;
                 board.unmake_null_move(undo);
                 if self.stopped {
                     return (None, 0);
@@ -596,15 +624,33 @@ impl<'a, Tt: TranspositionTable> Searcher<'a, Tt> {
         self.pv_table[ply] = line;
     }
 
+    /// Whether the current position is drawn by the fifty-move rule or repetition.
+    /// One repeat of a position reached inside the search is a draw: if the line
+    /// can recur once it can recur again, and stopping there saves the depth. A
+    /// position from the game itself needs the full threefold count.
     fn is_draw(&self, board: &Board, zobrist_key: u64) -> bool {
         if board.halfmove_clock() >= 100 {
             return true;
         }
-        self.position_history
-            .iter()
-            .filter(|&&seen| seen == zobrist_key)
-            .count()
-            >= 3
+        let current = self.position_history.len() - 1;
+        // Only positions since the last capture or pawn move can recur.
+        let oldest = current
+            .saturating_sub(board.halfmove_clock() as usize)
+            .max(self.repetition_floor);
+        let mut game_repeats = 0;
+        for index in (oldest..current).rev() {
+            if self.position_history[index] != zobrist_key {
+                continue;
+            }
+            if index > self.root_index {
+                return true;
+            }
+            game_repeats += 1;
+            if game_repeats == 2 {
+                return true;
+            }
+        }
+        false
     }
 
     fn ordering_context(&self, ply: i32) -> OrderingContext<'_> {
@@ -652,6 +698,7 @@ pub fn search_parallel<Tt: TranspositionTable + Sync>(
     transposition_table: &Tt,
     thread_count: usize,
     eval_net: Option<&Network>,
+    game_history: &[u64],
 ) -> SearchResult {
     let shared_stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -662,7 +709,8 @@ pub fn search_parallel<Tt: TranspositionTable + Sync>(
                 scope.spawn(move || {
                     let mut searcher =
                         Searcher::new_worker(transposition_table, shared_stop, index)
-                            .with_eval_net(eval_net);
+                            .with_eval_net(eval_net)
+                            .with_game_history(game_history);
                     searcher.search(&mut worker_board, limits, now)
                 })
             })
@@ -1198,7 +1246,7 @@ mod tests {
                 ("e2e4", 20_000),
                 ("b1c3", 20_000),
                 ("f8f7", 20_001), // a PVS re-search counts one node past the stop
-                ("h7h8", 2_650),
+                ("h7h8", 2_630),
                 ("a1c1", 20_000),
                 ("f6a6", 209),
             ],
@@ -1210,13 +1258,14 @@ mod tests {
         // Captured on the single-`&mut TranspositionTable` engine before the
         // generic-TT refactor and before pruning. With the toggles off the search
         // must still reproduce it, so an A/B baseline is the engine it claims to be.
+        // Draw detection later moved one count (h7h8, from 2,650) and no best move.
         assert_baseline(
             false,
             &[
                 ("b1c3", 20_000),
                 ("b1c3", 20_000),
                 ("f8f7", 20_000),
-                ("h7h8", 2_650),
+                ("h7h8", 2_630),
                 ("a1c1", 20_000),
                 ("f6a6", 190),
             ],
@@ -1232,7 +1281,7 @@ mod tests {
             max_depth: 4,
             ..Default::default()
         };
-        search_parallel(&board, &limits, Instant::now(), &table, threads, None)
+        search_parallel(&board, &limits, Instant::now(), &table, threads, None, &[])
     }
 
     #[test]
@@ -1257,7 +1306,7 @@ mod tests {
             move_time_ms: Some(200),
             ..Default::default()
         };
-        let result = search_parallel(&board, &limits, Instant::now(), &table, 4, None);
+        let result = search_parallel(&board, &limits, Instant::now(), &table, 4, None, &[]);
         assert!(result.best_move.is_some());
         assert!(result.elapsed_ms < 2_000, "elapsed {}", result.elapsed_ms);
     }
@@ -1340,5 +1389,96 @@ mod tests {
             result(Some(Move(20)), MATE - 5, 8),
         ]);
         assert_eq!(winner.best_move, Some(Move(20)));
+    }
+
+    // --- Draw detection ---
+
+    /// White is a rook up; the halfmove clock leaves room for a ten-ply history.
+    const ROOK_UP: &str = "8/8/8/4k3/8/4K3/8/3R4 w - - 10 20";
+
+    fn search_with_history(fen: &str, history: &[u64], depth: u32) -> SearchResult {
+        let (mut board, table) = searcher_for(fen);
+        let limits = SearchLimits {
+            max_depth: depth,
+            ..Default::default()
+        };
+        Searcher::new(&table)
+            .with_game_history(history)
+            .search(&mut board, &limits, Instant::now())
+    }
+
+    /// A ten-position game history in which `key` has already occurred twice.
+    fn seen_twice(key: u64) -> Vec<u64> {
+        let mut history: Vec<u64> = (1..=10).collect();
+        history[3] = key;
+        history[7] = key;
+        history
+    }
+
+    fn key_after(fen: &str, mv: Move) -> u64 {
+        let mut board = Board::from_fen(fen).unwrap();
+        board.make_move(mv);
+        board.zobrist()
+    }
+
+    #[test]
+    fn the_winning_side_avoids_a_threefold_repetition() {
+        let natural = search_with_history(ROOK_UP, &[], 4).best_move.unwrap();
+        let history = seen_twice(key_after(ROOK_UP, natural));
+        let result = search_with_history(ROOK_UP, &history, 4);
+        assert_ne!(result.best_move, Some(natural));
+        assert!(result.score > 300, "still winning, got {}", result.score);
+    }
+
+    #[test]
+    fn the_losing_side_takes_a_threefold_repetition() {
+        let lost = ROOK_UP.replace(" w ", " b ");
+        let mut board = Board::from_fen(&lost).unwrap();
+        let escape = generate_legal(&mut board)[0];
+        let result = search_with_history(&lost, &seen_twice(key_after(&lost, escape)), 4);
+        assert_eq!((result.best_move, result.score), (Some(escape), 0));
+    }
+
+    #[test]
+    fn a_drawn_root_still_searches_its_moves() {
+        let root = Board::from_fen(ROOK_UP).unwrap().zobrist();
+        let result = search_with_history(ROOK_UP, &seen_twice(root), 4);
+        assert!(result.score > 300, "searched, got {}", result.score);
+    }
+
+    #[test]
+    fn repetition_counts_once_in_the_search_and_twice_in_the_game() {
+        let (board, table) = searcher_for(ROOK_UP);
+        let key = board.zobrist();
+        let is_draw = |history: &[u64], root_index: usize, floor: usize| {
+            let mut searcher = Searcher::new(&table);
+            searcher.position_history = history.to_vec();
+            searcher.root_index = root_index;
+            searcher.repetition_floor = floor;
+            searcher.is_draw(&board, key)
+        };
+        // One repeat after the root is a draw; one before it is not; two are.
+        assert!(is_draw(&[1, key, 2, 3, 4, key], 0, 0));
+        assert!(!is_draw(&[1, key, 2, 3, 4, key], 3, 0));
+        assert!(is_draw(&[key, 1, 2, 3, key, 5, 6, 7, key], 6, 0));
+        // A null move between the two hides the earlier position.
+        assert!(!is_draw(&[1, key, 2, 3, 4, key], 0, 3));
+    }
+
+    #[test]
+    fn stalemate_at_the_horizon_is_a_draw() {
+        let (mut board, table) = searcher_for("7k/5K2/6Q1/8/8/8/8/8 b - - 0 1");
+        let mut searcher = Searcher::new(&table);
+        assert_eq!(searcher.negamax(&mut board, 0, -MATE, MATE, 1).1, 0);
+    }
+
+    #[test]
+    fn insufficient_material_scores_zero() {
+        for fen in [
+            "8/8/4k3/8/8/3NK3/8/8 w - - 0 1",
+            "8/8/4k3/8/8/3BK3/8/8 w - - 0 1",
+        ] {
+            assert_eq!(search_with_history(fen, &[], 4).score, 0, "{fen}");
+        }
     }
 }

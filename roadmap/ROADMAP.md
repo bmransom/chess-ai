@@ -175,3 +175,14 @@ time-control SPRT and kept only if it gains Elo.
 | Null-move pruning (+ `Board` null-move) (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Rust engine core |
 | Principal-variation search + late-move reductions (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Null-move pruning |
 | Measure + docs + re-baseline: +185 Elo [+132, +248] with the net, +87 [+49, +127] on PeSTO (@branransom) | Done | [search-pruning](specs/search-pruning/design.md) | Principal-variation search + late-move reductions |
+
+### Epic 8 — Draw detection
+
+Let the search see the draws it was blind to: repetition of the game's own positions,
+stalemate at the horizon, and insufficient material. Without this the engine repeated
+moves in won games. Found while researching endgame play.
+
+| Work | Status | Spec | Depends on |
+|---|---|---|---|
+| Game history + repetition, dead draws, startup warm-up (@branransom) | Done | [draw-detection](specs/draw-detection/design.md) | Search pruning |
+| Measure + docs: +81 Elo [+45, +120] (@branransom) | Done | [draw-detection](specs/draw-detection/design.md) | Game history + repetition, dead draws, startup warm-up |

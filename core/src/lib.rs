@@ -61,6 +61,9 @@ impl CapturedNode {
 #[pyclass(unsendable)]
 struct Searcher {
     board: Board,
+    /// Zobrist keys of the game's positions before `board`, oldest first, since the
+    /// last capture or pawn move. The search reads it to detect repetition.
+    game_history: Vec<u64>,
     transposition_table: ExclusiveTranspositionTable,
     last_decision_tree: Option<DecisionTree>,
     /// The NNUE network, when one has been loaded; otherwise leaf positions use
@@ -84,8 +87,14 @@ impl Searcher {
     #[new]
     fn new() -> Self {
         let hash_slots = tt::slots_for_mb(tt::DEFAULT_HASH_MB);
+        // Build the lazily-initialized attack, Zobrist, and evaluation tables now, so
+        // the first search does not spend its clock on them.
+        attacks::warm();
+        let board = Board::startpos();
+        eval::evaluate(&board);
         Searcher {
-            board: Board::startpos(),
+            board,
+            game_history: Vec::new(),
             transposition_table: ExclusiveTranspositionTable::new_sized(hash_slots),
             last_decision_tree: None,
             eval_net: None,
@@ -99,6 +108,7 @@ impl Searcher {
     /// any captured decision tree. The loaded NNUE network and thread count are kept.
     fn new_game(&mut self) {
         self.board = Board::startpos();
+        self.game_history.clear();
         self.transposition_table = ExclusiveTranspositionTable::new_sized(self.hash_slots);
         self.lockless_table = LocklessTranspositionTable::new_sized(self.hash_slots);
         self.last_decision_tree = None;
@@ -139,22 +149,29 @@ impl Searcher {
             Some(text) => Board::from_fen(&text).map_err(PyValueError::new_err)?,
             None => Board::startpos(),
         };
+        let mut game_history = Vec::new();
         if let Some(moves) = moves {
             for uci in moves {
+                game_history.push(board.zobrist());
                 if !apply_uci_move(&mut board, &uci) {
                     return Err(PyValueError::new_err(format!(
                         "illegal or malformed move '{uci}'"
                     )));
                 }
+                if board.halfmove_clock() == 0 {
+                    game_history.clear(); // a capture or pawn move cannot be undone
+                }
             }
         }
         self.board = board;
+        self.game_history = game_history;
         Ok(())
     }
 
     /// Set the position directly from a FEN.
     fn set_fen(&mut self, fen: &str) -> PyResult<()> {
         self.board = Board::from_fen(fen).map_err(PyValueError::new_err)?;
+        self.game_history.clear();
         Ok(())
     }
 
@@ -202,8 +219,9 @@ impl Searcher {
             let captured = nodes.into_iter().map(CapturedNode::from_tree).collect();
             self.last_decision_tree = Some((self.board.to_fen(), captured));
         }
-        let mut searcher =
-            search::Searcher::new(&self.transposition_table).with_eval_net(self.eval_net.as_ref());
+        let mut searcher = search::Searcher::new(&self.transposition_table)
+            .with_eval_net(self.eval_net.as_ref())
+            .with_game_history(&self.game_history);
         match searcher.best_move(&mut self.board, depth as i32) {
             Some(mv) => mv.to_uci(),
             None => NULL_MOVE.to_string(),
@@ -250,10 +268,12 @@ impl Searcher {
                 &self.lockless_table,
                 self.threads,
                 self.eval_net.as_ref(),
+                &self.game_history,
             )
         } else {
             let mut searcher = search::Searcher::new(&self.transposition_table)
-                .with_eval_net(self.eval_net.as_ref());
+                .with_eval_net(self.eval_net.as_ref())
+                .with_game_history(&self.game_history);
             searcher.search(&mut self.board, &limits, now)
         };
 
