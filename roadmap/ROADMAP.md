@@ -159,7 +159,7 @@ not a runtime strategy.
 | Lockless atomic table (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Generic TranspositionTable backend |
 | Lazy SMP coordinator (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Lockless atomic table |
 | Threads option + configurable Hash + seam guards (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Lazy SMP coordinator |
-| Measure (time-control SPRT) + docs (@branransom) | Ready | [parallel-search](specs/parallel-search/design.md) | Epic 7 (Done) — the depth-starved search measured ≤0 Elo; re-measure now that `movetime 6000` reaches depth 10–18 |
+| Measure (time-control SPRT) + docs: Threads=4 vs 1, +128 Elo [+87, +172] at 200 ms (@branransom) | Done | [parallel-search](specs/parallel-search/design.md) | Epic 7 (Done) |
 
 ### Epic 7 — Search pruning
 

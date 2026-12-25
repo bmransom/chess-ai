@@ -48,6 +48,11 @@ control): a wash. The workers re-search the same tree, so the shared TT only
 deduplicates redundant work. Search diversity is what converts the node throughput
 into Elo.
 
+**Superseded (2026-12-24).** That measurement ran on a depth-starved search. With pruning
+and the faster node rate, Threads=4 beats Threads=1 by **+128 Elo [+87, +172]** at 200 ms
+per move. Helpers stagger their depths, and the search returns worker 0's result: thread
+voting was tried and removed (`e4d38cc`).
+
 ## Search diversity — staggered depths and thread voting
 
 Two mechanisms make the workers search *differently*. Both touch only the

@@ -59,6 +59,12 @@ determinism baseline guards every later wave.
   zero, 61% draws). The lockstep workers re-search the same tree; the gain awaits
   Wave 6 (search diversity). Confound noted: `Threads=8` also swaps in the lossier
   packed lockless table, so part of the deficit is the table, not the threads.
+  **Re-measured (2026-12-24)** on the pruned, 3M-nps search: Threads=4 vs Threads=1 (both
+  NNUE, 200 ms per move, 81 pairs, three games at a time): **+128 Elo [+87, +172],
+  accept-H1**, bounds `[-10, +5]`. The estimate runs high because the SPRT stopped early.
+  Speedup to depth 11: 1.8× with four threads, 2.4× with six, 3.0× with twelve. These
+  helpers stagger their depths (6.1) and the search returns worker 0's result, so this
+  is also the 6.3 re-measure; the share due to staggering alone is unmeasured.
 - **5.2 Docs & board.** Add `Lazy SMP`, `lockless transposition table`, and the
   `Threads` option to `knowledge/glossary.md` with provenance; note the option in
   `AGENTS.md`; move the Epic 5 cards to Done. *Gate: `python3 scripts/knowledge.py
