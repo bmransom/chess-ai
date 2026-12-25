@@ -11,8 +11,17 @@ use crate::types::{lsb, pop_lsb, rank_of, square_bb, Bitboard, Color, PieceType,
 
 /// Every legal move for the side to move.
 pub fn generate_legal(board: &mut Board) -> Vec<Move> {
+    generate_legal_to(board, |_, _| !0)
+}
+
+/// Legal moves whose target lies in `targets(piece, from)`, in `generate_legal`'s
+/// order. Pawn captures, promotions, and castling are always included.
+pub fn generate_legal_to(
+    board: &mut Board,
+    targets: impl Fn(PieceType, Square) -> Bitboard,
+) -> Vec<Move> {
     let mut moves = Vec::with_capacity(48);
-    generate_pseudo_legal(board, &mut moves);
+    generate_pseudo_legal(board, &targets, &mut moves);
     let king_safety = KingSafety::of(board);
     moves.retain(|&mv| king_safety.is_legal(board, mv));
     moves
@@ -21,10 +30,28 @@ pub fn generate_legal(board: &mut Board) -> Vec<Move> {
 /// Whether the side to move has any legal move — mate and stalemate detection.
 /// Stops at the first one, where `generate_legal` tests them all.
 pub fn has_legal_move(board: &mut Board) -> bool {
-    let mut moves = Vec::with_capacity(48);
-    generate_pseudo_legal(board, &mut moves);
+    let us = board.side_to_move();
     let king_safety = KingSafety::of(board);
-    moves.into_iter().any(|mv| king_safety.is_legal(board, mv))
+    let all = |_, _| !0;
+    let mut moves = Vec::with_capacity(48);
+    generate_pawn_moves(board, us, &all, &mut moves);
+    if moves.iter().any(|&mv| king_safety.is_legal(board, mv)) {
+        return true;
+    }
+    // Castling needs no look: when it is legal, so is the king's step beside it.
+    [
+        PieceType::Knight,
+        PieceType::King,
+        PieceType::Bishop,
+        PieceType::Rook,
+        PieceType::Queen,
+    ]
+    .into_iter()
+    .any(|piece| {
+        moves.clear();
+        generate_piece_moves(board, us, piece, &all, &mut moves);
+        moves.iter().any(|&mv| king_safety.is_legal(board, mv))
+    })
 }
 
 /// What decides whether a move leaves the mover's king safe, computed once per
@@ -81,18 +108,12 @@ fn is_legal_when_played(board: &mut Board, mv: Move) -> bool {
     safe
 }
 
-fn generate_pseudo_legal(board: &Board, moves: &mut Vec<Move>) {
-    let us = board.side_to_move();
-    generate_pawn_moves(board, us, moves);
-    generate_knight_moves(board, us, moves);
-    generate_slider_moves(board, us, PieceType::Bishop, moves);
-    generate_slider_moves(board, us, PieceType::Rook, moves);
-    generate_slider_moves(board, us, PieceType::Queen, moves);
-    generate_king_moves(board, us, moves);
-    generate_castling(board, us, moves);
-}
-
-fn generate_pawn_moves(board: &Board, us: Color, moves: &mut Vec<Move>) {
+fn generate_pawn_moves(
+    board: &Board,
+    us: Color,
+    targets: &impl Fn(PieceType, Square) -> Bitboard,
+    moves: &mut Vec<Move>,
+) {
     let enemy = board.occupancy(us.opponent());
     let empty = !board.occupied();
     let forward: i8 = if us == Color::White { 8 } else { -8 };
@@ -108,10 +129,13 @@ fn generate_pawn_moves(board: &Board, us: Color, moves: &mut Vec<Move>) {
             if rank_of(push) == promo_rank {
                 push_promotions(moves, from, push, false);
             } else {
-                moves.push(Move::new(from, push, flag::QUIET));
+                let allowed = targets(PieceType::Pawn, from);
+                if allowed & square_bb(push) != 0 {
+                    moves.push(Move::new(from, push, flag::QUIET));
+                }
                 if rank_of(from) == start_rank {
                     let double = (push as i8 + forward) as Square;
-                    if empty & square_bb(double) != 0 {
+                    if empty & allowed & square_bb(double) != 0 {
                         moves.push(Move::new(from, double, flag::DOUBLE_PAWN_PUSH));
                     }
                 }
@@ -157,37 +181,48 @@ fn push_promotions(moves: &mut Vec<Move>, from: Square, to: Square, capture: boo
     }
 }
 
-fn generate_knight_moves(board: &Board, us: Color, moves: &mut Vec<Move>) {
-    let own = board.occupancy(us);
-    let enemy = board.occupancy(us.opponent());
-    let mut knights = board.pieces(us, PieceType::Knight);
-    while knights != 0 {
-        let from = pop_lsb(&mut knights);
-        push_targets(moves, from, knight_attacks(from) & !own, enemy);
+fn generate_pseudo_legal(
+    board: &Board,
+    targets: &impl Fn(PieceType, Square) -> Bitboard,
+    moves: &mut Vec<Move>,
+) {
+    let us = board.side_to_move();
+    generate_pawn_moves(board, us, targets, moves);
+    for piece in [
+        PieceType::Knight,
+        PieceType::Bishop,
+        PieceType::Rook,
+        PieceType::Queen,
+        PieceType::King,
+    ] {
+        generate_piece_moves(board, us, piece, targets, moves);
     }
+    generate_castling(board, us, moves);
 }
 
-fn generate_king_moves(board: &Board, us: Color, moves: &mut Vec<Move>) {
-    let own = board.occupancy(us);
-    let enemy = board.occupancy(us.opponent());
-    let from = board.king_square(us);
-    push_targets(moves, from, king_attacks(from) & !own, enemy);
-}
-
-fn generate_slider_moves(board: &Board, us: Color, piece_type: PieceType, moves: &mut Vec<Move>) {
+/// Every pseudo-legal move of one piece type but the pawn, to its allowed targets.
+fn generate_piece_moves(
+    board: &Board,
+    us: Color,
+    piece: PieceType,
+    targets: &impl Fn(PieceType, Square) -> Bitboard,
+    moves: &mut Vec<Move>,
+) {
     let own = board.occupancy(us);
     let enemy = board.occupancy(us.opponent());
     let occupied = board.occupied();
-    let mut sliders = board.pieces(us, piece_type);
-    while sliders != 0 {
-        let from = pop_lsb(&mut sliders);
-        let attacks = match piece_type {
+    let mut pieces = board.pieces(us, piece);
+    while pieces != 0 {
+        let from = pop_lsb(&mut pieces);
+        let attacks = match piece {
+            PieceType::Pawn => unreachable!("pawns have their own generator"),
+            PieceType::Knight => knight_attacks(from),
             PieceType::Bishop => bishop_attacks(from, occupied),
             PieceType::Rook => rook_attacks(from, occupied),
             PieceType::Queen => queen_attacks(from, occupied),
-            _ => 0,
+            PieceType::King => king_attacks(from),
         };
-        push_targets(moves, from, attacks & !own, enemy);
+        push_targets(moves, from, attacks & !own & targets(piece, from), enemy);
     }
 }
 
@@ -280,7 +315,9 @@ mod tests {
         // walk through positions rich in pins, checks, en passant, and castling.
         fn walk(board: &mut Board, depth: u32) {
             let mut moves = Vec::new();
-            generate_pseudo_legal(board, &mut moves);
+            generate_pseudo_legal(board, &|_, _| !0, &mut moves);
+            let any_legal = !generate_legal(board).is_empty();
+            assert_eq!(has_legal_move(board), any_legal, "{}", board.to_fen());
             let king_safety = KingSafety::of(board);
             for mv in moves {
                 let legal = is_legal_when_played(board, mv);

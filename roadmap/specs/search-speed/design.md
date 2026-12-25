@@ -26,6 +26,7 @@ nodes is unchanged by construction; only the node rate moves.
 | Accumulator | `int16` units on an `AccumulatorStack`; a move is applied only when its position is evaluated | equals a full refresh; a debug assertion at every evaluation |
 | Output | `activated_dot` sums 16 lanes in `i32` | exact at its limits |
 | Ordering | `MovePicker` finds the next-best move on demand | determinism tests |
+| Quiescence | `generate_legal_to` leaves out quiet moves that cannot give check; `has_legal_move` generates one piece type at a time | equals filtering every legal move, at every node of the same walk |
 
 **Overflow is rejected at load.** `Network::from_bytes` refuses a network whose
 accumulator could leave `int16` for any 32 pieces, or whose output weights could
@@ -50,6 +51,16 @@ nodes each.
 `[-10, +5]`), against the build before this work, with the NNUE evaluation at 200 ms per
 move. The estimate runs high because the SPRT stopped early, and a faster search gains
 most at short time controls.
+
+**Quiescence step**, measured the same way on the tree that skips losing exchanges:
+
+| Step | PeSTO | NNUE |
+|---|---|---|
+| Before | 2.30M nps | 2.46M nps |
+| Generate only captures and checks | **2.93M** | **3.00M** |
+
+**Rejected: an evaluation cache.** A direct-mapped cache of 65,536 evaluations per search
+hit 17–33% of the time and raised the node rate only 4%, too little to justify the state.
 
 ## Naming and provenance
 

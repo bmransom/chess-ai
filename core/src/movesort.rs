@@ -12,7 +12,7 @@ use crate::attacks::{
 use crate::board::Board;
 use crate::chess_move::Move;
 use crate::eval::{mg_position_value, PIECE_VALUES};
-use crate::movegen::generate_legal;
+use crate::movegen::{generate_legal, generate_legal_to};
 use crate::types::{square_bb, Bitboard, Color, PieceType, Square, NUM_PIECE_TYPES};
 
 /// Flattened size of the history table: side × from × to.
@@ -76,6 +76,15 @@ impl CheckDetector {
             check_squares,
             discoverers: slider_blockers(board, king, us) & board.occupancy(us),
         }
+    }
+
+    /// Where `piece` could give check by moving from `from`; anywhere, if moving it could
+    /// discover one.
+    fn possible_check_squares(&self, piece: PieceType, from: Square) -> Bitboard {
+        if self.discoverers & square_bb(from) != 0 {
+            return !0;
+        }
+        self.check_squares[piece.index()]
     }
 
     /// Does playing `mv` give check to the opponent?
@@ -182,11 +191,11 @@ enum MoveGroup {
 /// Score `moves` for ordering, keeping those `keep` accepts by group.
 fn pick_from(
     board: &mut Board,
+    detector: &CheckDetector,
     moves: Vec<Move>,
     context: &OrderingContext,
     keep: impl Fn(MoveGroup) -> bool,
 ) -> MovePicker {
-    let detector = CheckDetector::of(board);
     let mut remaining = Vec::with_capacity(moves.len());
     for (index, mv) in moves.into_iter().enumerate() {
         let group = if detector.gives_check(board, mv) {
@@ -248,17 +257,25 @@ fn ordering_key(
 
 /// Legal moves ordered checks → captures (MVV-LVA) → quiet (killers, history, value).
 pub fn prioritize_legal_moves(board: &mut Board, context: &OrderingContext) -> MovePicker {
+    let detector = CheckDetector::of(board);
     let moves = generate_legal(board);
-    pick_from(board, moves, context, |_| true)
+    pick_from(board, &detector, moves, context, |_| true)
 }
 
 /// Moves searched in quiescence: every evasion when in check, else checks +
 /// captures.
 pub fn get_moves_to_dequiet(board: &mut Board, context: &OrderingContext) -> MovePicker {
-    let evading = in_check(board);
-    let moves = generate_legal(board);
-    pick_from(board, moves, context, |group| {
-        evading || group != MoveGroup::Quiet
+    if in_check(board) {
+        return prioritize_legal_moves(board, context);
+    }
+    let detector = CheckDetector::of(board);
+    let enemy = board.occupancy(board.side_to_move().opponent());
+    // Leave out quiet moves that cannot give check instead of generating them all.
+    let moves = generate_legal_to(board, |piece, from| {
+        enemy | detector.possible_check_squares(piece, from)
+    });
+    pick_from(board, &detector, moves, context, |group| {
+        group != MoveGroup::Quiet
     })
 }
 
@@ -294,6 +311,14 @@ mod tests {
     fn check_detection_agrees_with_playing_the_move() {
         fn walk(board: &mut Board, depth: u32) {
             let detector = CheckDetector::of(board);
+            // Quiescence generates only captures and checks: it must miss none of them.
+            let context = OrderingContext::empty();
+            let evading = in_check(board);
+            let dequieting: Vec<Move> = get_moves_to_dequiet(board, &context).collect();
+            let filtered: Vec<Move> = prioritize_legal_moves(board, &context)
+                .filter(|&mv| evading || mv.is_capture() || gives_check_when_played(board, mv))
+                .collect();
+            assert_eq!(dequieting, filtered, "{}", board.to_fen());
             for mv in generate_legal(board) {
                 assert_eq!(
                     detector.gives_check(board, mv),
@@ -335,7 +360,11 @@ mod tests {
 
     fn ordered_quiets(board: &mut Board, context: &OrderingContext) -> Vec<Move> {
         let moves = generate_legal(board);
-        pick_from(board, moves, context, |group| group == MoveGroup::Quiet).collect()
+        let detector = CheckDetector::of(board);
+        pick_from(board, &detector, moves, context, |group| {
+            group == MoveGroup::Quiet
+        })
+        .collect()
     }
 
     #[test]
